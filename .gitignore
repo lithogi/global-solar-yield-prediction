@@ -1,0 +1,32 @@
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Python bytecode & test/tool caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Streamlit secrets & local env vars (keep .streamlit/config.toml trackable for theming)
+.streamlit/secrets.toml
+.env
+.env.*
+
+# Packaging / distribution
+build/
+dist/
+*.egg-info/
+
+# Internal project notes
+specs.md
+
+# OS & IDE metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
