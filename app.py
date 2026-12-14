@@ -28,15 +28,75 @@ st.markdown(
     "meteorological records, and forecast 1-year energy yield and financial ROI."
 )
 
-# Sidebar: System Configuration Parameters (Phase 3)
+# Sidebar: Quick Presets, System Configuration & Financial ROI
+SYSTEM_PRESETS: dict[str, dict[str, str | float]] = {
+    "home": {"label": "Home", "area": 25.0, "cost": 7500.0},
+    "small_business": {"label": "Small Business", "area": 50.0, "cost": 15000.0},
+    "commercial": {"label": "Commercial", "area": 250.0, "cost": 65000.0},
+}
+
+
+def _matching_preset(area: float, cost: float) -> str | None:
+    """Return the preset key when area and installation cost match a tier, else None."""
+    for preset_key, cfg in SYSTEM_PRESETS.items():
+        if abs(area - float(cfg["area"])) < 1e-6 and abs(cost - float(cfg["cost"])) < 1e-6:
+            return preset_key
+    return None
+
+
+if "panel_area_input" not in st.session_state:
+    st.session_state["panel_area_input"] = float(SYSTEM_PRESETS["small_business"]["area"])
+if "installation_cost_input" not in st.session_state:
+    st.session_state["installation_cost_input"] = float(SYSTEM_PRESETS["small_business"]["cost"])
+if "system_preset" not in st.session_state:
+    st.session_state["system_preset"] = _matching_preset(
+        float(st.session_state["panel_area_input"]),
+        float(st.session_state["installation_cost_input"]),
+    )
+
+
+def _on_preset_change() -> None:
+    selected = st.session_state.get("system_preset")
+    if selected in SYSTEM_PRESETS:
+        st.session_state["panel_area_input"] = float(SYSTEM_PRESETS[selected]["area"])
+        st.session_state["installation_cost_input"] = float(SYSTEM_PRESETS[selected]["cost"])
+    else:
+        st.session_state["system_preset"] = _matching_preset(
+            float(st.session_state.get("panel_area_input", 50.0)),
+            float(st.session_state.get("installation_cost_input", 15000.0)),
+        )
+
+
+def _sync_preset_from_inputs() -> None:
+    st.session_state["system_preset"] = _matching_preset(
+        float(st.session_state.get("panel_area_input", 50.0)),
+        float(st.session_state.get("installation_cost_input", 15000.0)),
+    )
+
+
+st.sidebar.selectbox(
+    "System Scale Preset",
+    options=list(SYSTEM_PRESETS.keys()),
+    format_func=lambda key: str(SYSTEM_PRESETS[key]["label"]),
+    placeholder="Custom configuration",
+    filter_mode=None,
+    key="system_preset",
+    on_change=_on_preset_change,
+    help="Snap panel area and installation cost to typical residential or commercial tiers.",
+)
+
+st.sidebar.divider()
 st.sidebar.header("⚙️ Solar Panel Configuration")
-panel_area = st.sidebar.number_input(
-    "Panel Area (m²)",
-    min_value=1.0,
-    max_value=100000.0,
-    value=50.0,
-    step=5.0,
-    help="Total surface area of installed solar photovoltaic panels in square meters.",
+panel_area = float(
+    st.sidebar.number_input(
+        "Panel Area (m²)",
+        min_value=1.0,
+        max_value=100000.0,
+        step=5.0,
+        key="panel_area_input",
+        on_change=_sync_preset_from_inputs,
+        help="Active PV surface area. A typical home roof array is 20–40 m².",
+    )
 )
 
 base_efficiency_pct = st.sidebar.slider(
@@ -45,7 +105,7 @@ base_efficiency_pct = st.sidebar.slider(
     max_value=30.0,
     value=20.0,
     step=0.5,
-    help="Nominal solar panel efficiency at Standard Test Conditions (STC, 25°C).",
+    help="Rated conversion efficiency at 25°C (modern panels: 19–22%).",
 )
 
 temp_coefficient_pct = st.sidebar.slider(
@@ -54,12 +114,26 @@ temp_coefficient_pct = st.sidebar.slider(
     max_value=1.0,
     value=0.35,
     step=0.01,
-    help="Rate of efficiency degradation per °C when cell temperature exceeds 25°C (typically 0.35% - 0.50% / °C).",
+    help="Relative efficiency lost per °C above 25°C cell temp (typical: 0.30–0.45%).",
+)
+
+nameplate_kwp = panel_area * (float(base_efficiency_pct) / 100.0)
+if nameplate_kwp >= 1000.0:
+    capacity_str = f"{nameplate_kwp / 1000.0:,.2f} MWp"
+elif nameplate_kwp < 1.0:
+    capacity_str = f"{nameplate_kwp:,.2f} kWp"
+else:
+    capacity_str = f"{nameplate_kwp:,.1f} kWp"
+approx_panels = max(1, round(panel_area / 2.0))
+panel_word = "panel" if approx_panels == 1 else "panels"
+st.sidebar.caption(
+    f"ℹ️ Equivalent to a **{capacity_str}** nameplate system (~{approx_panels:,} {panel_word} at 2 m² each)."
 )
 
 # Sidebar: Financial & ROI Parameters (Phase 5)
 st.sidebar.divider()
 st.sidebar.header("💰 Financial & ROI Calculator")
+
 electricity_rate = st.sidebar.number_input(
     "Electricity Rate ($ / kWh)",
     min_value=0.0,
@@ -67,28 +141,21 @@ electricity_rate = st.sidebar.number_input(
     value=0.16,
     step=0.01,
     format="%.2f",
-    help="Local retail electricity tariff in USD per kWh (U.S. average is ~$0.16/kWh).",
+    help="Retail grid tariff per kWh used to value your generated solar power.",
 )
 
-include_install_cost = st.sidebar.checkbox(
-    "Include Installation Cost & Payback",
-    value=True,
-    help="Toggle capital cost modeling to calculate simple payback period, annual ROI %, and break-even cash flow.",
-)
-
-installation_cost: float | None = None
-if include_install_cost:
-    installation_cost = float(
-        st.sidebar.number_input(
-            "Estimated Installation Cost ($)",
-            min_value=0.0,
-            max_value=10000000.0,
-            value=15000.0,
-            step=500.0,
-            format="%.0f",
-            help="Net upfront system cost in USD (after any tax credits or rebates).",
-        )
+installation_cost = float(
+    st.sidebar.number_input(
+        "Estimated Installation Cost ($)",
+        min_value=0.0,
+        max_value=10000000.0,
+        step=500.0,
+        format="%.0f",
+        key="installation_cost_input",
+        on_change=_sync_preset_from_inputs,
+        help="Net upfront system cost after any rebates or tax credits.",
     )
+)
 
 
 @st.cache_data(show_spinner=False)
@@ -717,61 +784,43 @@ if "solar_data" in st.session_state:
         ),
     )
 
-    if include_install_cost and installation_cost is not None:
-        if roi["payback_years"] is None:
-            payback_str = "N/A"
-            payback_delta = "Increase rate or yield"
-            payback_color = "off"
-            payback_help = "Payback cannot be reached when projected annual savings are $0."
-        elif roi["payback_years"] == 0.0:
-            payback_str = "Immediate (0 yrs)"
-            payback_delta = "$0 upfront cost"
-            payback_color = "normal"
-            payback_help = "Installation cost is set to $0."
-        else:
-            payback_str = f"{roi['payback_years']:.1f} Years"
-            payback_delta = f"{roi['annual_roi_pct']:.1f}% annual ROI"
-            payback_color = "normal"
-            fast = roi["payback_fastest_years"]
-            slow = roi["payback_slowest_years"]
-            range_note = (
-                f" 80% range: {fast:.1f} – {slow:.1f} years."
-                if (fast is not None and slow is not None)
-                else ""
-            )
-            payback_help = (
-                f"Simple capital payback based on ${installation_cost:,.0f} installation cost.{range_note}"
-            )
-
-        k3.metric(
-            "Simple Payback Period",
-            payback_str,
-            delta=payback_delta,
-            delta_color=payback_color,
-            help=payback_help,
-        )
-        k4.metric(
-            "80% Annual Savings Range",
-            f"${roi['savings_lower']:,.0f} – ${roi['savings_upper']:,.0f}",
-            delta=f"${installation_cost:,.0f} system cost",
-            delta_color="off",
-            help="Conservative (10th percentile) to optimistic (90th percentile) annual bill savings.",
-        )
+    if roi["payback_years"] is None:
+        payback_str = "N/A"
+        payback_delta = "Increase rate or yield"
+        payback_color = "off"
+        payback_help = "Payback cannot be reached when projected annual savings are $0."
+    elif roi["payback_years"] == 0.0:
+        payback_str = "Immediate (0 yrs)"
+        payback_delta = "$0 upfront cost"
+        payback_color = "normal"
+        payback_help = "Installation cost is set to $0."
     else:
-        k3.metric(
-            "80% Annual Savings Range",
-            f"${roi['savings_lower']:,.0f} – ${roi['savings_upper']:,.0f}",
-            delta="Conservative – Optimistic",
-            delta_color="off",
-            help="Conservative (10th percentile) to optimistic (90th percentile) annual bill savings.",
+        payback_str = f"{roi['payback_years']:.1f} Years"
+        payback_delta = f"{roi['annual_roi_pct']:.1f}% annual ROI"
+        payback_color = "normal"
+        fast = roi["payback_fastest_years"]
+        slow = roi["payback_slowest_years"]
+        range_note = (
+            f" 80% range: {fast:.1f} – {slow:.1f} years."
+            if (fast is not None and slow is not None)
+            else ""
         )
-        k4.metric(
-            "Projected Avg Daily Yield",
-            f"{avg_future_daily:.2f} kWh/day",
-            delta=f"Hist. avg: {avg_daily_yield:.2f} kWh/day",
-            delta_color="off",
-            help="Projected mean daily energy yield over the next 365 days compared to the historical average.",
-        )
+        payback_help = f"Simple capital payback based on ${installation_cost:,.0f} installation cost.{range_note}"
+
+    k3.metric(
+        "Simple Payback Period",
+        payback_str,
+        delta=payback_delta,
+        delta_color=payback_color,
+        help=payback_help,
+    )
+    k4.metric(
+        "80% Annual Savings Range",
+        f"${roi['savings_lower']:,.0f} – ${roi['savings_upper']:,.0f}",
+        delta=f"${installation_cost:,.0f} system cost",
+        delta_color="off",
+        help="Conservative (10th percentile) to optimistic (90th percentile) annual bill savings.",
+    )
 
     # Row 2: Historical Baseline & Thermodynamic Physics Summary
     st.markdown("#### ⚡ Historical Baseline & Physics Summary")
@@ -842,7 +891,7 @@ if "solar_data" in st.session_state:
         )
         st.plotly_chart(fig_monthly, width="stretch", config=plotly_config)
 
-        if include_install_cost and installation_cost is not None and installation_cost > 0:
+        if installation_cost > 0:
             fig_payback = create_payback_chart(
                 installation_cost=installation_cost,
                 annual_savings=float(roi["annual_savings"]),
