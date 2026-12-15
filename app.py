@@ -188,6 +188,24 @@ def format_energy(kwh_val: float) -> str:
     return f"{kwh_val:,.1f} kWh"
 
 
+def format_currency(val: float) -> str:
+    """Format USD KPI values cleanly without false-precision cents at larger scales."""
+    if abs(val) >= 1_000_000.0:
+        return f"${val / 1_000_000.0:,.2f}M"
+    if abs(val) >= 100.0:
+        return f"${val:,.0f}"
+    return f"${val:,.2f}"
+
+
+def format_compact_currency(val: float) -> str:
+    """Compact USD formatting for side-by-side range bounds to prevent card truncation."""
+    if abs(val) >= 1_000_000.0:
+        return f"${val / 1_000_000.0:,.2f}M"
+    if abs(val) >= 10_000.0:
+        return f"${val / 1_000.0:,.1f}k"
+    return f"${val:,.0f}"
+
+
 def create_combined_yield_chart(
     historical_df: pd.DataFrame,
     forecast_yield_df: pd.DataFrame,
@@ -767,28 +785,29 @@ if "solar_data" in st.session_state:
         format_energy(annual_pred_kwh),
         delta=f"~{avg_future_daily:.1f} kWh/day avg",
         delta_color="off",
+        delta_arrow="off",
+        border=True,
         help=(
-            f"Expected 365-day generation. 80% prediction interval: "
-            f"{format_energy(annual_lower_kwh)} – {format_energy(annual_upper_kwh)}."
+            f"Projected 365-day generation (80% range: "
+            f"{format_energy(annual_lower_kwh)} – {format_energy(annual_upper_kwh)})."
         ),
     )
 
     k2.metric(
         "Expected Annual Savings",
-        f"${roi['annual_savings']:,.2f}",
-        delta=f"~${roi['monthly_avg_savings']:,.2f} / mo",
+        format_currency(float(roi["annual_savings"])),
+        delta=f"~{format_currency(float(roi['monthly_avg_savings']))} / mo",
         delta_color="off",
-        help=(
-            f"Projected utility bill savings at ${electricity_rate:.2f}/kWh. "
-            f"80% range: ${roi['savings_lower']:,.0f} – ${roi['savings_upper']:,.0f} / yr."
-        ),
+        delta_arrow="off",
+        border=True,
+        help=f"Projected annual bill savings valued at ${electricity_rate:.2f}/kWh.",
     )
 
     if roi["payback_years"] is None:
         payback_str = "N/A"
         payback_delta = "Increase rate or yield"
         payback_color = "off"
-        payback_help = "Payback cannot be reached when projected annual savings are $0."
+        payback_help = "Payback cannot be reached when annual savings are $0."
     elif roi["payback_years"] == 0.0:
         payback_str = "Immediate (0 yrs)"
         payback_delta = "$0 upfront cost"
@@ -801,48 +820,70 @@ if "solar_data" in st.session_state:
         fast = roi["payback_fastest_years"]
         slow = roi["payback_slowest_years"]
         range_note = (
-            f" 80% range: {fast:.1f} – {slow:.1f} years."
+            f" (80% range: {fast:.1f} – {slow:.1f} yrs)"
             if (fast is not None and slow is not None)
             else ""
         )
-        payback_help = f"Simple capital payback based on ${installation_cost:,.0f} installation cost.{range_note}"
+        payback_help = f"Break-even time on ${installation_cost:,.0f} cost{range_note}."
 
     k3.metric(
         "Simple Payback Period",
         payback_str,
         delta=payback_delta,
         delta_color=payback_color,
+        delta_arrow="off",
+        border=True,
         help=payback_help,
+    )
+
+    savings_low = float(roi["savings_lower"])
+    savings_high = float(roi["savings_upper"])
+    exact_range_note = (
+        f" (${savings_low:,.0f} – ${savings_high:,.0f})" if savings_high >= 10_000.0 else ""
     )
     k4.metric(
         "80% Annual Savings Range",
-        f"${roi['savings_lower']:,.0f} – ${roi['savings_upper']:,.0f}",
+        f"{format_compact_currency(savings_low)} – {format_compact_currency(savings_high)}",
         delta=f"${installation_cost:,.0f} system cost",
         delta_color="off",
-        help="Conservative (10th percentile) to optimistic (90th percentile) annual bill savings.",
+        delta_arrow="off",
+        border=True,
+        help=f"10th to 90th percentile annual savings from weather uncertainty{exact_range_note}.",
     )
 
     # Row 2: Historical Baseline & Thermodynamic Physics Summary
     st.markdown("#### ⚡ Historical Baseline & Physics Summary")
     h1, h2, h3, h4 = st.columns(4)
     h1.metric(
-        f"Historical Total ({len(df):,} d)",
+        "Historical Total Yield",
         format_energy(total_yield_kwh),
         delta=f"Peak: {df['Daily_Yield_kWh'].max():.1f} kWh/day",
         delta_color="off",
+        delta_arrow="off",
+        border=True,
+        help=f"Cumulative generation modeled across {len(df):,} historical days.",
     )
     h2.metric(
         "Avg Daily Generation (Hist.)",
         f"{avg_daily_yield:.2f} kWh/day",
+        delta=f"Min: {df['Daily_Yield_kWh'].min():.1f} kWh/day",
+        delta_color="off",
+        delta_arrow="off",
+        border=True,
+        help="Mean daily historical output across all seasons.",
     )
+
+    has_thermal_drop = avg_eff_pct < base_efficiency_pct - 1e-4
     h3.metric(
         "Avg Operating Efficiency",
         f"{avg_eff_pct:.2f}%",
-        delta=f"{eff_delta_pct:.2f}% vs STC" if avg_eff_pct < base_efficiency_pct - 1e-4 else "0.00% vs STC",
+        delta=f"{eff_delta_pct:.2f}% vs STC" if has_thermal_drop else "0.00% vs STC",
+        delta_color="normal" if has_thermal_drop else "off",
+        delta_arrow="auto" if has_thermal_drop else "off",
+        border=True,
         help=(
-            f"Irradiance-weighted operating efficiency incorporating Ross NOCT (45°C) daytime cell heating "
-            f"({rel_thermal_loss_pct:.1f}% relative thermal energy loss; avg daytime cell temp: "
-            f"{df['Cell_Temp_C'].mean():.1f}°C vs {df['T2M'].mean():.1f}°C ambient)."
+            f"Output-weighted efficiency after heat losses "
+            f"({rel_thermal_loss_pct:.1f}% thermal loss; {df['Cell_Temp_C'].mean():.1f}°C avg cell temp)."
         ),
     )
     h4.metric(
@@ -850,6 +891,9 @@ if "solar_data" in st.session_state:
         f"{df['ALLSKY_SFC_SW_DWN'].mean():.2f} kWh/m²/day",
         delta=f"Avg Temp: {df['T2M'].mean():.1f} °C",
         delta_color="off",
+        delta_arrow="off",
+        border=True,
+        help="Mean daily solar insolation (equivalent to Peak Sun Hours/day).",
     )
 
     # Interactive visualization tabs
