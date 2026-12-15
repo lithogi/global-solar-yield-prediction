@@ -9,6 +9,8 @@ from physics import (
     compute_solar_metrics,
     compute_forecasted_yield,
     calculate_financial_roi,
+    calibrate_persistence_metrics,
+    compute_calibrated_annual_yield,
     aggregate_monthly_forecast,
 )
 
@@ -200,7 +202,7 @@ class TestSolarPhysics(unittest.TestCase):
             calculate_financial_roi(annual_yield_kwh=100.0, electricity_rate=0.16, installation_cost=-500.0)
 
     def test_aggregate_monthly_forecast_365_days_mid_month_start(self):
-        # Start mid-month (Dec 14, 2026) for 365 days -> wraps seamlessly into 12 calendar months
+        # Start Dec 14, 2026 for 365 days -> Dec 2026 has 18 days vs 13 in Dec 2027, so Dec '26 leads
         dates = pd.date_range("2026-12-14", periods=365, freq="D")
         fc_df = pd.DataFrame(
             {
@@ -213,11 +215,145 @@ class TestSolarPhysics(unittest.TestCase):
         monthly = aggregate_monthly_forecast(fc_df, electricity_rate=0.16)
 
         self.assertEqual(len(monthly), 12)
-        self.assertEqual(monthly["Month"].tolist(), ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"])
+        self.assertEqual(
+            monthly["Month"].tolist(),
+            [
+                "Dec '26",
+                "Jan '27",
+                "Feb '27",
+                "Mar '27",
+                "Apr '27",
+                "May '27",
+                "Jun '27",
+                "Jul '27",
+                "Aug '27",
+                "Sep '27",
+                "Oct '27",
+                "Nov '27",
+            ],
+        )
         self.assertEqual(int(monthly["Days"].sum()), 365)
         # Monthly totals reconcile 100% with the 365-day annual totals
         self.assertAlmostEqual(float(monthly["yield_pred"].sum()), float(fc_df["yield_pred"].sum()))
         self.assertAlmostEqual(float(monthly["savings_pred"].sum()), float(fc_df["yield_pred"].sum() * 0.16))
+
+        # Calibrated monthly bounds are strictly tighter than naive linear summation (30 * 5 = 150 kWh)
+        jan_row = monthly.loc[monthly["Month"] == "Jan '27"].iloc[0]
+        naive_jan_half = 31 * 5.0
+        cal_jan_half = float(jan_row["yield_pred"] - jan_row["yield_lower"])
+        self.assertGreater(cal_jan_half, 0.0)
+        self.assertLess(cal_jan_half, naive_jan_half * 0.5)
+
+        # Late-month start (Jul 25, 2026): Jul 2026 has 7 days vs 24 in Jul 2027, so Aug '26 leads and Jul '27 finishes
+        late_dates = pd.date_range("2026-07-25", periods=365, freq="D")
+        late_fc_df = fc_df.set_index(late_dates)
+        late_monthly = aggregate_monthly_forecast(late_fc_df, electricity_rate=0.16)
+        self.assertEqual(
+            late_monthly["Month"].tolist(),
+            [
+                "Aug '26",
+                "Sep '26",
+                "Oct '26",
+                "Nov '26",
+                "Dec '26",
+                "Jan '27",
+                "Feb '27",
+                "Mar '27",
+                "Apr '27",
+                "May '27",
+                "Jun '27",
+                "Jul '27",
+            ],
+        )
+
+    def test_persistence_and_calibrated_annual_yield_bounds(self):
+        rng = np.random.default_rng(123)
+        n_days = 365 * 5
+        hist_dates = pd.date_range("2021-01-01", periods=n_days, freq="D")
+        doy = np.arange(n_days) % 365
+        seasonal = 4.8 + 2.2 * np.sin(2.0 * np.pi * (doy - 80) / 365.25)
+
+        # Generate AR(1) weather shocks with true rho = 0.40
+        ar_noise = np.zeros(n_days)
+        for i in range(1, n_days):
+            ar_noise[i] = 0.40 * ar_noise[i - 1] + rng.normal(0.0, 0.7)
+
+        hist_5y = pd.DataFrame(
+            {"ALLSKY_SFC_SW_DWN": np.clip(seasonal + ar_noise, 0.1, 10.0)},
+            index=hist_dates,
+        )
+        hist_1y = hist_5y.iloc[-365:]
+
+        m_5y = calibrate_persistence_metrics(hist_5y)
+        m_1y = calibrate_persistence_metrics(hist_1y)
+
+        # Recovers positive synoptic persistence without seasonal inflation (~0.40, not 0.85)
+        self.assertGreater(m_5y["rho1"], 0.25)
+        self.assertLess(m_5y["rho1"], 0.55)
+        # 5 years of history yields lower baseline model estimation error than 1 year
+        self.assertLess(m_5y["sigma_model"], m_1y["sigma_model"])
+
+        # Daily forecast with ±40% daily cloud/sun spread (20 kWh expected, 12–28 kWh daily 80% range)
+        fc_dates = pd.date_range("2026-01-01", periods=365, freq="D")
+        fc_df = pd.DataFrame(
+            {
+                "yield_pred": np.full(365, 20.0),
+                "yield_lower": np.full(365, 12.0),
+                "yield_upper": np.full(365, 28.0),
+            },
+            index=fc_dates,
+        )
+        ann = compute_calibrated_annual_yield(fc_df, persistence_metrics=m_5y)
+        expected_annual = 365.0 * 20.0  # 7,300 kWh
+        self.assertAlmostEqual(ann["annual_pred_kwh"], expected_annual)
+
+        rel_lower = (expected_annual - ann["annual_lower_kwh"]) / expected_annual
+        rel_upper = (ann["annual_upper_kwh"] - expected_annual) / expected_annual
+        # Realistic P10/P90 annual solar band (~4% to ~10%), far narrower than ±40% naive sum
+        self.assertGreater(rel_lower, 0.04)
+        self.assertLess(rel_lower, 0.11)
+        self.assertAlmostEqual(rel_lower, rel_upper, places=4)
+
+        # Weather and model quadrature components reconcile identically to Year-1 annual half-width
+        reconstructed_lower = np.hypot(ann["weather_half_lower_kwh"], ann["model_half_lower_kwh"])
+        self.assertAlmostEqual(reconstructed_lower, expected_annual - ann["annual_lower_kwh"], places=5)
+
+    def test_annual_degradation_across_forecast_and_payback(self):
+        fc_weather = pd.DataFrame(
+            {
+                "irradiance_pred": np.full(365, 5.0),
+                "irradiance_lower": np.full(365, 3.5),
+                "irradiance_upper": np.full(365, 6.5),
+                "temp_pred": np.full(365, 20.0),
+            },
+            index=pd.date_range("2026-01-01", periods=365, freq="D"),
+        )
+        base_fc = compute_forecasted_yield(fc_weather, area=50.0, base_efficiency=0.20, temp_coefficient=0.0035)
+        deg_fc = compute_forecasted_yield(
+            fc_weather,
+            area=50.0,
+            base_efficiency=0.20,
+            temp_coefficient=0.0035,
+            annual_degradation=0.005,
+        )
+
+        # Day 365 experiences exact 1-year (0.5%) degradation
+        self.assertAlmostEqual(
+            float(deg_fc["yield_pred"].iloc[-1]),
+            float(base_fc["yield_pred"].iloc[-1]) * 0.995,
+            places=6,
+        )
+        self.assertLess(float(deg_fc["yield_pred"].sum()), float(base_fc["yield_pred"].sum()))
+
+        # Degraded payback is longer than zero-degradation payback and matches continuous 25y cash-flow crossover
+        roi_no_deg = calculate_financial_roi(10000.0, 0.15, installation_cost=15000.0, annual_degradation=0.0)
+        roi_deg = calculate_financial_roi(10000.0, 0.15, installation_cost=15000.0, annual_degradation=0.005)
+        self.assertAlmostEqual(roi_no_deg["payback_years"], 10.0)
+        self.assertGreater(roi_deg["payback_years"], 10.0)
+
+        # Unreachable payback (cost >= S1 / d) returns None cleanly
+        roi_unreach = calculate_financial_roi(1000.0, 0.10, installation_cost=50000.0, annual_degradation=0.005)
+        self.assertIsNone(roi_unreach["payback_years"])
 
 
 if __name__ == "__main__":

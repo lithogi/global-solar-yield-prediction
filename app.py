@@ -1,5 +1,7 @@
 import html
 import importlib
+import inspect
+import re
 import streamlit as st
 import folium
 from streamlit_folium import st_folium
@@ -9,13 +11,18 @@ import numpy as np
 from data_loader import fetch_nasa_data, normalize_longitude, reverse_geocode_location
 import physics
 
-if not hasattr(physics, "estimate_cell_temperature"):
+if (
+    not hasattr(physics, "compute_calibrated_annual_yield")
+    or "annual_degradation" not in inspect.signature(physics.calculate_financial_roi).parameters
+):
     importlib.reload(physics)
 
 from physics import (
     compute_solar_metrics,
     compute_forecasted_yield,
     calculate_financial_roi,
+    calibrate_persistence_metrics,
+    compute_calibrated_annual_yield,
     aggregate_monthly_forecast,
 )
 from forecaster import forecast_solar_weather
@@ -86,7 +93,7 @@ st.sidebar.selectbox(
 )
 
 st.sidebar.divider()
-st.sidebar.header("⚙️ Solar Panel Configuration")
+st.sidebar.header("Solar Panel Configuration")
 panel_area = float(
     st.sidebar.number_input(
         "Panel Area (m²)",
@@ -117,6 +124,17 @@ temp_coefficient_pct = st.sidebar.slider(
     help="Relative efficiency lost per °C above 25°C cell temp (typical: 0.30–0.45%).",
 )
 
+apply_degradation = st.sidebar.checkbox(
+    "Apply 0.5%/yr panel degradation",
+    value=False,
+    key="apply_degradation",
+    help=(
+        "Models typical tier-1 PV output decay of 0.5% per year across forecasted yield, "
+        "ROI, payback period, and 25-year cash flow (~88.5% output by Year 25)."
+    ),
+)
+annual_degradation_rate = 0.005 if apply_degradation else 0.0
+
 nameplate_kwp = panel_area * (float(base_efficiency_pct) / 100.0)
 if nameplate_kwp >= 1000.0:
     capacity_str = f"{nameplate_kwp / 1000.0:,.2f} MWp"
@@ -127,12 +145,12 @@ else:
 approx_panels = max(1, round(panel_area / 2.0))
 panel_word = "panel" if approx_panels == 1 else "panels"
 st.sidebar.caption(
-    f"ℹ️ Equivalent to a **{capacity_str}** nameplate system (~{approx_panels:,} {panel_word} at 2 m² each)."
+    f"Equivalent to a **{capacity_str}** nameplate system (~{approx_panels:,} {panel_word} at 2 m² each)."
 )
 
 # Sidebar: Financial & ROI Parameters (Phase 5)
 st.sidebar.divider()
-st.sidebar.header("💰 Financial & ROI Calculator")
+st.sidebar.header("Financial & ROI Calculator")
 
 electricity_rate = st.sidebar.number_input(
     "Electricity Rate ($ / kWh)",
@@ -212,30 +230,42 @@ def create_combined_yield_chart(
     title: str,
 ) -> go.Figure:
     """
-    Plot historical daily solar energy yield seamlessly alongside the 365-day
-    Prophet forecast and its 80% prediction interval envelope.
+    Plot historical daily solar energy yield (faded daily + 30-day rolling trend)
+    alongside the 365-day Prophet forecast and its 80% prediction interval envelope.
     """
     fig = go.Figure()
 
-    # Connect the first forecast point visually to the final historical point
     hist_series = historical_df["Daily_Yield_kWh"]
+    rolling_hist = hist_series.rolling(window=30, min_periods=1, center=True).mean()
     last_hist_date = hist_series.index[-1]
-    last_hist_val = float(hist_series.iloc[-1])
 
-    fc_dates = pd.Index([last_hist_date]).append(forecast_yield_df.index)
-    fc_pred = np.concatenate([[last_hist_val], forecast_yield_df["yield_pred"].values])
-    fc_lower = np.concatenate([[last_hist_val], forecast_yield_df["yield_lower"].values])
-    fc_upper = np.concatenate([[last_hist_val], forecast_yield_df["yield_upper"].values])
+    fc_dates = forecast_yield_df.index
+    fc_pred = forecast_yield_df["yield_pred"].values
+    fc_lower = forecast_yield_df["yield_lower"].values
+    fc_upper = forecast_yield_df["yield_upper"].values
+    fc_bounds = np.stack([fc_lower, fc_upper], axis=-1)
 
-    # Historical daily yield trace
+    # Historical daily yield trace (faded background)
     fig.add_trace(
         go.Scatter(
             x=hist_series.index,
             y=hist_series.values,
             mode="lines",
-            name="Historical Yield",
-            line=dict(color="#0284c7", width=1.6),
-            hovertemplate="%{x|%b %d, %Y}<br>Historical: <b>%{y:.2f} kWh</b><extra></extra>",
+            name="Daily Historical",
+            line=dict(color="rgba(2, 132, 199, 0.28)", width=1.1),
+            hovertemplate="Daily: <b>%{y:.2f} kWh</b><extra></extra>",
+        )
+    )
+
+    # Historical 30-day centered rolling average
+    fig.add_trace(
+        go.Scatter(
+            x=rolling_hist.index,
+            y=rolling_hist.values,
+            mode="lines",
+            name="30-Day Rolling Avg",
+            line=dict(color="#0284c7", width=2.4),
+            hovertemplate="30d Avg: <b>%{y:.2f} kWh</b><extra></extra>",
         )
     )
 
@@ -272,8 +302,12 @@ def create_combined_yield_chart(
             y=fc_pred,
             mode="lines",
             name="1-Year Forecast",
-            line=dict(color="#10b981", width=2.1),
-            hovertemplate="%{x|%b %d, %Y}<br>Forecast: <b>%{y:.2f} kWh</b><extra></extra>",
+            line=dict(color="#10b981", width=2.3),
+            customdata=fc_bounds,
+            hovertemplate=(
+                "Forecast: <b>%{y:.2f} kWh</b> "
+                "(%{customdata[0]:.1f}–%{customdata[1]:.1f} kWh)<extra></extra>"
+            ),
         )
     )
 
@@ -298,6 +332,7 @@ def create_combined_yield_chart(
         hovermode="x unified",
         xaxis=dict(
             type="date",
+            hoverformat="%b %d, %Y",
             range=[default_start.strftime("%Y-%m-%d"), max_date.strftime("%Y-%m-%d")],
             minallowed=min_date,
             maxallowed=max_date,
@@ -306,10 +341,10 @@ def create_combined_yield_chart(
                 xanchor="left",
                 y=1.04,
                 buttons=[
-                    dict(count=1, label="Forecast (1y)", step="year", stepmode="backward"),
-                    dict(count=2, label="2y Window", step="year", stepmode="backward"),
-                    dict(count=3, label="3y", step="year", stepmode="backward"),
-                    dict(step="all", label="All History"),
+                    dict(count=1, label="Forecast Only", step="year", stepmode="backward"),
+                    dict(count=2, label="1Y Hist + Forecast", step="year", stepmode="backward"),
+                    dict(count=3, label="2Y Hist + Forecast", step="year", stepmode="backward"),
+                    dict(step="all", label="All"),
                 ],
             ),
             rangeslider=dict(visible=False),
@@ -390,7 +425,7 @@ def create_monthly_breakdown_chart(monthly_df: pd.DataFrame, electricity_rate: f
             hovertemplate=(
                 "<b>%{x}</b><br>"
                 "Expected Yield: <b>%{y:,.1f} kWh</b> (%{customdata[3]:,.0f} – %{customdata[4]:,.0f} kWh)<br>"
-                "Expected Savings: <b>$%{customdata[0]:,.2f}</b> ($%{customdata[1]:,.0f} – $%{customdata[2]:,.0f})"
+                "Expected Savings: <b>$%{customdata[0]:,.0f}</b> ($%{customdata[1]:,.0f} – $%{customdata[2]:,.0f})"
                 "<extra></extra>"
             ),
         )
@@ -408,11 +443,57 @@ def create_monthly_breakdown_chart(monthly_df: pd.DataFrame, electricity_rate: f
         ),
         margin=dict(l=50, r=25, t=70, b=35),
         height=390,
-        xaxis=dict(title="Calendar Month"),
+        xaxis=dict(title="Forecast Month"),
         yaxis=dict(title="Monthly Energy Yield (kWh)", range=[0, max_y * 1.16]),
         showlegend=False,
     )
     return fig
+
+
+def _cumulative_cash_flow(
+    installation_cost: float,
+    year1_savings: float,
+    horizon_years: int,
+    annual_degradation: float,
+) -> np.ndarray:
+    """Compute cumulative net cash flow across years 0..horizon_years with compound annual degradation."""
+    if horizon_years <= 0:
+        return np.array([-installation_cost], dtype=float)
+    t = np.arange(1, horizon_years + 1, dtype=float)
+    yearly_cash = year1_savings * ((1.0 - annual_degradation) ** (t - 1.0))
+    return np.concatenate([[-installation_cost], -installation_cost + np.cumsum(yearly_cash)])
+
+
+def _cumulative_cash_flow_bounds(
+    net_expected: np.ndarray,
+    installation_cost: float,
+    horizon_years: int,
+    annual_degradation: float,
+    weather_half_lower: float,
+    weather_half_upper: float,
+    model_half_lower: float,
+    model_half_upper: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Propagate 1-year calibrated savings uncertainty across years 0..horizon_years:
+    year-to-year weather variance scales as sqrt(sum(w_t^2)), while systematic
+    long-term resource/model uncertainty scales as sum(w_t).
+    """
+    if horizon_years <= 0:
+        base = np.array([-installation_cost], dtype=float)
+        return base, base
+
+    t = np.arange(1, horizon_years + 1, dtype=float)
+    weights = (1.0 - annual_degradation) ** (t - 1.0)
+    w1 = np.concatenate([[0.0], np.cumsum(weights)])
+    w2 = np.concatenate([[0.0], np.sqrt(np.cumsum(weights ** 2))])
+
+    half_lower = np.hypot(weather_half_lower * w2, model_half_lower * w1)
+    half_upper = np.hypot(weather_half_upper * w2, model_half_upper * w1)
+
+    net_lower = np.maximum(-installation_cost, net_expected - half_lower)
+    net_upper = net_expected + half_upper
+    return net_lower, net_upper
 
 
 def create_payback_chart(
@@ -421,19 +502,56 @@ def create_payback_chart(
     savings_lower: float | None,
     savings_upper: float | None,
     horizon_years: int = 25,
+    annual_degradation: float = 0.0,
+    weather_savings_half_lower: float | None = None,
+    weather_savings_half_upper: float | None = None,
+    model_savings_half_lower: float | None = None,
+    model_savings_half_upper: float | None = None,
 ) -> go.Figure:
     """
     Create a 25-year cumulative net cash flow chart illustrating the break-even
-    payback crossover point and 80% uncertainty fan.
+    payback crossover point, optional panel degradation, and calibrated 80% fan.
     """
     years = np.arange(0, horizon_years + 1)
-    net_expected = -installation_cost + years * annual_savings
+    net_expected = _cumulative_cash_flow(
+        installation_cost=installation_cost,
+        year1_savings=annual_savings,
+        horizon_years=horizon_years,
+        annual_degradation=annual_degradation,
+    )
 
     fig = go.Figure()
 
     if savings_lower is not None and savings_upper is not None:
-        net_upper = -installation_cost + years * savings_upper
-        net_lower = -installation_cost + years * savings_lower
+        if (
+            weather_savings_half_lower is not None
+            and weather_savings_half_upper is not None
+            and model_savings_half_lower is not None
+            and model_savings_half_upper is not None
+        ):
+            net_lower, net_upper = _cumulative_cash_flow_bounds(
+                net_expected=net_expected,
+                installation_cost=installation_cost,
+                horizon_years=horizon_years,
+                annual_degradation=annual_degradation,
+                weather_half_lower=weather_savings_half_lower,
+                weather_half_upper=weather_savings_half_upper,
+                model_half_lower=model_savings_half_lower,
+                model_half_upper=model_savings_half_upper,
+            )
+        else:
+            net_upper = _cumulative_cash_flow(
+                installation_cost=installation_cost,
+                year1_savings=savings_upper,
+                horizon_years=horizon_years,
+                annual_degradation=annual_degradation,
+            )
+            net_lower = _cumulative_cash_flow(
+                installation_cost=installation_cost,
+                year1_savings=savings_lower,
+                horizon_years=horizon_years,
+                annual_degradation=annual_degradation,
+            )
 
         fig.add_trace(
             go.Scatter(
@@ -462,13 +580,45 @@ def create_payback_chart(
         go.Scatter(
             x=years,
             y=net_expected,
-            mode="lines+markers",
-            name="Expected Cumulative Net Cash Flow",
-            line=dict(color="#10b981", width=2.4),
-            marker=dict(size=5),
-            hovertemplate="Year %{x}<br>Net Cash Flow: <b>$%{y:,.0f}</b><extra></extra>",
+            mode="lines",
+            name="Expected Net Cash Flow",
+            line=dict(color="#10b981", width=2.5),
+            hovertemplate="Net Cash Flow: <b>$%{y:,.0f}</b><extra></extra>",
         )
     )
+
+    # Interpolate continuous break-even crossover year where cumulative cash flow reaches $0
+    crossover_indices = np.where(net_expected >= 0.0)[0]
+    if len(crossover_indices) > 0:
+        idx = int(crossover_indices[0])
+        if idx == 0:
+            breakeven_year = 0.0
+        else:
+            prev_val = float(net_expected[idx - 1])
+            curr_val = float(net_expected[idx])
+            denom = curr_val - prev_val
+            breakeven_year = (idx - 1) + (-prev_val / denom if denom > 0 else 0.0)
+
+        breakeven_x = round(breakeven_year, 1)
+        label_pos = "bottom right" if breakeven_year < horizon_years * 0.72 else "top left"
+        fig.add_trace(
+            go.Scatter(
+                x=[breakeven_x],
+                y=[0.0],
+                mode="markers+text",
+                name=f"Break-Even ({breakeven_year:.1f} yrs)",
+                marker=dict(
+                    color="#f59e0b",
+                    size=10,
+                    symbol="diamond",
+                    line=dict(color="#ffffff", width=1.5),
+                ),
+                text=[f"Break-even: {breakeven_year:.1f} yrs"],
+                textposition=label_pos,
+                textfont=dict(size=11, color="#b45309"),
+                hovertemplate=f"Break-Even: <b>{breakeven_year:.1f} yrs</b> ($0 net)<extra></extra>",
+            )
+        )
 
     fig.update_layout(
         title=dict(
@@ -480,7 +630,7 @@ def create_payback_chart(
             yanchor="top",
         ),
         margin=dict(l=55, r=25, t=70, b=40),
-        height=360,
+        height=370,
         hovermode="x unified",
         xaxis=dict(title="Years Since Installation", dtick=5),
         yaxis=dict(title="Cumulative Net Savings ($ USD)", tickprefix="$"),
@@ -501,13 +651,22 @@ def create_payback_chart(
     return fig
 
 
-def create_time_series_chart(series: pd.Series, title: str, y_title: str, line_color: str) -> go.Figure:
+def create_time_series_chart(
+    series: pd.Series,
+    title: str,
+    y_title: str,
+    unit_suffix: str,
+    line_color: str,
+    faded_color: str,
+    rangemode: str = "normal",
+) -> go.Figure:
     """
-    Create a responsive Plotly line chart with bounded zoom and generous
-    title spacing to avoid any visual overlap with the plot area.
+    Plot a daily meteorological series (faded background) alongside its centered
+    30-day rolling average trend.
     """
     min_date = series.index.min()
     max_date = series.index.max()
+    rolling_series = series.rolling(window=30, min_periods=1, center=True).mean()
 
     fig = go.Figure()
     fig.add_trace(
@@ -515,9 +674,19 @@ def create_time_series_chart(series: pd.Series, title: str, y_title: str, line_c
             x=series.index,
             y=series.values,
             mode="lines",
-            name=title,
-            line=dict(color=line_color, width=1.8),
-            hovertemplate="%{x|%b %d, %Y}<br><b>%{y:.2f}</b> " + y_title + "<extra></extra>",
+            name="Daily",
+            line=dict(color=faded_color, width=1.1),
+            hovertemplate=f"Daily: <b>%{{y:.2f}} {unit_suffix}</b><extra></extra>",
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=rolling_series.index,
+            y=rolling_series.values,
+            mode="lines",
+            name="30-Day Rolling Avg",
+            line=dict(color=line_color, width=2.4),
+            hovertemplate=f"30d Avg: <b>%{{y:.2f}} {unit_suffix}</b><extra></extra>",
         )
     )
 
@@ -531,16 +700,18 @@ def create_time_series_chart(series: pd.Series, title: str, y_title: str, line_c
             yanchor="top",
             pad=dict(b=15),
         ),
-        margin=dict(l=50, r=25, t=80, b=30),
-        height=350,
+        margin=dict(l=50, r=25, t=85, b=30),
+        height=360,
         hovermode="x unified",
         xaxis=dict(
+            type="date",
+            hoverformat="%b %d, %Y",
             minallowed=min_date,
             maxallowed=max_date,
             rangeselector=dict(
-                x=0.05,
-                xanchor="right",
-                y=1.08,
+                x=0.0,
+                xanchor="left",
+                y=1.04,
                 buttons=[
                     dict(count=6, label="6m", step="month", stepmode="backward"),
                     dict(count=1, label="1y", step="year", stepmode="backward"),
@@ -549,9 +720,9 @@ def create_time_series_chart(series: pd.Series, title: str, y_title: str, line_c
                 ],
             ),
             rangeslider=dict(visible=False),
-            type="date",
         ),
-        yaxis=dict(title=y_title, fixedrange=False),
+        yaxis=dict(title=y_title, fixedrange=False, rangemode=rangemode),
+        legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="right", x=1.0),
     )
     return fig
 
@@ -559,11 +730,16 @@ def create_time_series_chart(series: pd.Series, title: str, y_title: str, line_c
 def create_efficiency_chart(eff_percent_series: pd.Series, base_efficiency_pct: float) -> go.Figure:
     """
     Plot NOCT-adjusted daily operating efficiency (%) alongside a centered
-    30-day rolling average wave and STC nominal reference line.
+    30-day rolling average wave and labeled STC nominal reference line.
     """
     min_date = eff_percent_series.index.min()
     max_date = eff_percent_series.index.max()
     rolling_eff = eff_percent_series.rolling(window=30, min_periods=1, center=True).mean()
+
+    min_eff = float(eff_percent_series.min()) if len(eff_percent_series) else base_efficiency_pct - 2.0
+    eff_span = max(0.6, float(base_efficiency_pct) - min_eff)
+    y_min = max(0.0, min_eff - eff_span * 0.12)
+    y_max = float(base_efficiency_pct) + max(0.35, eff_span * 0.18)
 
     fig = go.Figure()
     fig.add_trace(
@@ -571,7 +747,7 @@ def create_efficiency_chart(eff_percent_series: pd.Series, base_efficiency_pct: 
             x=eff_percent_series.index,
             y=eff_percent_series.values,
             mode="lines",
-            name="Daily Operating Eff.",
+            name="Daily",
             line=dict(color="rgba(139, 92, 246, 0.28)", width=1.1),
             hovertemplate="Daily: <b>%{y:.2f}%</b><extra></extra>",
         )
@@ -589,7 +765,7 @@ def create_efficiency_chart(eff_percent_series: pd.Series, base_efficiency_pct: 
 
     fig.update_layout(
         title=dict(
-            text="<b>NOCT-Adjusted Solar Panel Operating Efficiency (Daily & 30-Day Trend)</b>",
+            text="<b>Solar Panel Operating Efficiency (Daily & 30-Day Rolling Avg)</b>",
             font=dict(size=15),
             x=0.0,
             y=0.98,
@@ -601,6 +777,8 @@ def create_efficiency_chart(eff_percent_series: pd.Series, base_efficiency_pct: 
         height=360,
         hovermode="x unified",
         xaxis=dict(
+            type="date",
+            hoverformat="%b %d, %Y",
             minallowed=min_date,
             maxallowed=max_date,
             rangeselector=dict(
@@ -615,9 +793,8 @@ def create_efficiency_chart(eff_percent_series: pd.Series, base_efficiency_pct: 
                 ],
             ),
             rangeslider=dict(visible=False),
-            type="date",
         ),
-        yaxis=dict(title="Operating Efficiency (%)", fixedrange=False),
+        yaxis=dict(title="Operating Efficiency (%)", range=[y_min, y_max], fixedrange=False),
         legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="right", x=1.0),
         shapes=[
             dict(
@@ -629,6 +806,156 @@ def create_efficiency_chart(eff_percent_series: pd.Series, base_efficiency_pct: 
                 y0=base_efficiency_pct,
                 y1=base_efficiency_pct,
                 line=dict(color="#64748b", width=1.2, dash="dot"),
+            )
+        ],
+        annotations=[
+            dict(
+                xref="paper",
+                yref="y",
+                x=0.99,
+                y=base_efficiency_pct,
+                xanchor="right",
+                yanchor="bottom",
+                yshift=2,
+                text=f"STC Rated ({base_efficiency_pct:g}%)",
+                showarrow=False,
+                font=dict(size=11, color="#64748b"),
+            )
+        ],
+    )
+    return fig
+
+
+def create_temperature_comparison_chart(
+    air_temp_series: pd.Series,
+    cell_temp_series: pd.Series,
+    stc_temp: float = 25.0,
+) -> go.Figure:
+    """
+    Overlay operating solar cell temperature (Ross NOCT model) against 2-meter
+    ambient air temperature (daily + 30-day rolling averages) and the 25°C STC
+    thermal derating threshold.
+    """
+    min_date = air_temp_series.index.min()
+    max_date = air_temp_series.index.max()
+    rolling_cell = cell_temp_series.rolling(window=30, min_periods=1, center=True).mean()
+    rolling_air = air_temp_series.rolling(window=30, min_periods=1, center=True).mean()
+
+    low_t = min(float(air_temp_series.min()), float(cell_temp_series.min())) if len(air_temp_series) else 0.0
+    high_t = max(float(cell_temp_series.max()), stc_temp) if len(cell_temp_series) else 45.0
+    span_t = max(5.0, high_t - low_t)
+    y_min = low_t - span_t * 0.08
+    y_max = high_t + max(2.5, span_t * 0.10)
+
+    fig = go.Figure()
+
+    # Operating cell temperature (daily background + 30d rolling trend grouped together)
+    fig.add_trace(
+        go.Scatter(
+            x=cell_temp_series.index,
+            y=cell_temp_series.values,
+            mode="lines",
+            legendgroup="cell",
+            showlegend=False,
+            hoverinfo="skip",
+            line=dict(color="rgba(239, 68, 68, 0.22)", width=1.0),
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=rolling_cell.index,
+            y=rolling_cell.values,
+            mode="lines",
+            name="Operating Cell Temp (NOCT)",
+            legendgroup="cell",
+            line=dict(color="#ef4444", width=2.4),
+            customdata=cell_temp_series.values,
+            hovertemplate="Cell Temp: <b>%{customdata:.1f} °C</b> (30d avg: %{y:.1f} °C)<extra></extra>",
+        )
+    )
+
+    # Ambient 2m air temperature (daily background + 30d rolling trend grouped together)
+    fig.add_trace(
+        go.Scatter(
+            x=air_temp_series.index,
+            y=air_temp_series.values,
+            mode="lines",
+            legendgroup="air",
+            showlegend=False,
+            hoverinfo="skip",
+            line=dict(color="rgba(2, 132, 199, 0.22)", width=1.0),
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=rolling_air.index,
+            y=rolling_air.values,
+            mode="lines",
+            name="Ambient Air Temp (2m)",
+            legendgroup="air",
+            line=dict(color="#0284c7", width=2.4),
+            customdata=air_temp_series.values,
+            hovertemplate="Ambient Air: <b>%{customdata:.1f} °C</b> (30d avg: %{y:.1f} °C)<extra></extra>",
+        )
+    )
+
+    fig.update_layout(
+        title=dict(
+            text="<b>Ambient Air vs. Operating Solar Cell Temperature (Daily & 30-Day Rolling Avg)</b>",
+            font=dict(size=15),
+            x=0.0,
+            y=0.98,
+            xanchor="left",
+            yanchor="top",
+            pad=dict(b=15),
+        ),
+        margin=dict(l=50, r=25, t=85, b=30),
+        height=370,
+        hovermode="x unified",
+        xaxis=dict(
+            type="date",
+            hoverformat="%b %d, %Y",
+            minallowed=min_date,
+            maxallowed=max_date,
+            rangeselector=dict(
+                x=0.0,
+                xanchor="left",
+                y=1.04,
+                buttons=[
+                    dict(count=6, label="6m", step="month", stepmode="backward"),
+                    dict(count=1, label="1y", step="year", stepmode="backward"),
+                    dict(count=3, label="3y", step="year", stepmode="backward"),
+                    dict(step="all", label="All"),
+                ],
+            ),
+            rangeslider=dict(visible=False),
+        ),
+        yaxis=dict(title="Temperature (°C)", range=[y_min, y_max], fixedrange=False),
+        legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="right", x=1.0),
+        shapes=[
+            dict(
+                type="line",
+                xref="paper",
+                yref="y",
+                x0=0.0,
+                x1=1.0,
+                y0=stc_temp,
+                y1=stc_temp,
+                line=dict(color="#64748b", width=1.3, dash="dash"),
+            )
+        ],
+        annotations=[
+            dict(
+                xref="paper",
+                yref="y",
+                x=0.99,
+                y=stc_temp,
+                xanchor="right",
+                yanchor="bottom",
+                yshift=2,
+                text=f"{stc_temp:g}°C STC Derating Threshold",
+                showarrow=False,
+                font=dict(size=11, color="#64748b"),
             )
         ],
     )
@@ -690,16 +1017,16 @@ with col_info:
         )
         location_name = clicked_location_name or resolve_location_name(lat, lon)
 
-        location_line = f"  \n🌍 **Location:** {location_name}" if location_name else ""
+        location_line = f"  \n**Location:** {location_name}" if location_name else ""
         st.success(
-            f"📍 **Location Selected:**\n\n"
+            f"**Location Selected**\n\n"
             f"**Latitude:** `{lat}` | **Longitude:** `{lon}`"
             f"{location_line}"
         )
 
         years = st.slider("Historical Data Range (Years)", min_value=1, max_value=10, value=5)
 
-        if st.button("🛰️ Fetch NASA Meteorological Data", type="primary"):
+        if st.button("Fetch NASA Meteorological Data", type="primary"):
             with st.spinner(f"Fetching {years} years of daily data from NASA POWER API..."):
                 try:
                     df = get_cached_nasa_data(lat, lon, years=years)
@@ -712,7 +1039,7 @@ with col_info:
                 except Exception as e:
                     st.error(f"Error fetching NASA data: {e}")
     else:
-        st.info("👈 Click any point on the map to select coordinates.")
+        st.info("Click any point on the map to select coordinates.")
 
 # 5. Display executive KPIs, financial ROI, and interactive visualizations once loaded
 if "solar_data" in st.session_state:
@@ -737,12 +1064,18 @@ if "solar_data" in st.session_state:
         area=float(panel_area),
         base_efficiency=float(base_efficiency_pct / 100.0),
         temp_coefficient=float(temp_coefficient_pct / 100.0),
+        annual_degradation=annual_degradation_rate,
     )
 
-    # Compute Phase 5 Financial ROI & 12-Month aggregations
-    annual_pred_kwh = float(forecast_yield_df["yield_pred"].sum())
-    annual_lower_kwh = float(forecast_yield_df["yield_lower"].sum())
-    annual_upper_kwh = float(forecast_yield_df["yield_upper"].sum())
+    # Compute Phase 5 Financial ROI & 12-Month aggregations with autocorrelation-calibrated bounds
+    persistence_metrics = calibrate_persistence_metrics(raw_df)
+    annual_bounds = compute_calibrated_annual_yield(
+        forecast_yield_df=forecast_yield_df,
+        persistence_metrics=persistence_metrics,
+    )
+    annual_pred_kwh = float(annual_bounds["annual_pred_kwh"])
+    annual_lower_kwh = float(annual_bounds["annual_lower_kwh"])
+    annual_upper_kwh = float(annual_bounds["annual_upper_kwh"])
     avg_future_daily = float(forecast_yield_df["yield_pred"].mean())
 
     roi = calculate_financial_roi(
@@ -751,15 +1084,21 @@ if "solar_data" in st.session_state:
         yield_lower_kwh=annual_lower_kwh,
         yield_upper_kwh=annual_upper_kwh,
         installation_cost=installation_cost,
+        annual_degradation=annual_degradation_rate,
     )
     monthly_df = aggregate_monthly_forecast(
         forecast_yield_df=forecast_yield_df,
         electricity_rate=float(electricity_rate),
+        persistence_metrics=persistence_metrics,
     )
 
     # Historical summary stats (energy-weighted operating efficiency reflects actual generation losses)
     total_yield_kwh = float(df["Daily_Yield_kWh"].sum())
     avg_daily_yield = float(df["Daily_Yield_kWh"].mean())
+    hist_annual_yield_kwh = avg_daily_yield * 365.0
+    specific_yield_kwh_kwp = (
+        hist_annual_yield_kwh / nameplate_kwp if nameplate_kwp > 0.0 else 0.0
+    )
     total_insolation_kwh = float((df["ALLSKY_SFC_SW_DWN"].clip(lower=0.0) * float(panel_area)).sum())
     avg_eff_pct = (
         (total_yield_kwh / total_insolation_kwh) * 100.0
@@ -774,10 +1113,10 @@ if "solar_data" in st.session_state:
     )
 
     st.divider()
-    st.subheader(f"📊 Solar Yield & Financial ROI Dashboard ({selected_location})")
+    st.subheader(f"Solar Yield & Financial ROI ({selected_location})")
 
     # Row 1: Headline 1-Year Forecast & Financial ROI KPI Cards
-    st.markdown("#### 🔮 1-Year Projected Performance & ROI")
+    st.markdown("#### 1-Year Projected Performance & ROI")
     k1, k2, k3, k4 = st.columns(4)
 
     k1.metric(
@@ -807,7 +1146,11 @@ if "solar_data" in st.session_state:
         payback_str = "N/A"
         payback_delta = "Increase rate or yield"
         payback_color = "off"
-        payback_help = "Payback cannot be reached when annual savings are $0."
+        payback_help = (
+            "Payback cannot be reached when annual savings are $0."
+            if float(roi["annual_savings"]) == 0.0
+            else "Cumulative savings do not reach installation cost under the selected degradation rate."
+        )
     elif roi["payback_years"] == 0.0:
         payback_str = "Immediate (0 yrs)"
         payback_delta = "$0 upfront cost"
@@ -824,7 +1167,8 @@ if "solar_data" in st.session_state:
             if (fast is not None and slow is not None)
             else ""
         )
-        payback_help = f"Break-even time on ${installation_cost:,.0f} cost{range_note}."
+        deg_note = " Includes 0.5%/yr panel degradation." if apply_degradation else ""
+        payback_help = f"Break-even time on ${installation_cost:,.0f} cost{range_note}.{deg_note}"
 
     k3.metric(
         "Simple Payback Period",
@@ -852,16 +1196,20 @@ if "solar_data" in st.session_state:
     )
 
     # Row 2: Historical Baseline & Thermodynamic Physics Summary
-    st.markdown("#### ⚡ Historical Baseline & Physics Summary")
+    st.markdown("#### Historical Baseline & Physics Summary")
     h1, h2, h3, h4 = st.columns(4)
     h1.metric(
-        "Historical Total Yield",
-        format_energy(total_yield_kwh),
-        delta=f"Peak: {df['Daily_Yield_kWh'].max():.1f} kWh/day",
+        "Historical Annual Yield",
+        format_energy(hist_annual_yield_kwh),
+        delta=f"~{specific_yield_kwh_kwp:,.0f} kWh/kWp/yr",
         delta_color="off",
         delta_arrow="off",
         border=True,
-        help=f"Cumulative generation modeled across {len(df):,} historical days.",
+        help=(
+            f"Annualized historical generation across {len(df):,} days "
+            f"({format_energy(total_yield_kwh)} cumulative; peak {df['Daily_Yield_kWh'].max():.1f} kWh/day). "
+            f"Subtext shows site specific yield per kWp of nameplate capacity."
+        ),
     )
     h2.metric(
         "Avg Daily Generation (Hist.)",
@@ -899,10 +1247,10 @@ if "solar_data" in st.session_state:
     # Interactive visualization tabs
     tab_combined, tab_monthly, tab_weather, tab_data = st.tabs(
         [
-            "🔮 Historical + 1-Year Forecast",
-            "💰 Monthly ROI & Breakdown",
-            "🌤️ Weather & Physics Trends",
-            "📋 Datasets",
+            "📈 Yield Forecast",
+            "💰 Monthly & 25-Yr ROI",
+            "🌡️ Physics & Climate",
+            "📥 Data & Export",
         ]
     )
 
@@ -922,11 +1270,6 @@ if "solar_data" in st.session_state:
             ),
         )
         st.plotly_chart(fig_combined, width="stretch", config=plotly_config)
-        st.caption(
-            "💡 **Tip:** Default view focuses on the most recent year of historical generation transitioning into "
-            "the 365-day Prophet forecast. Use the range buttons (**Forecast (1y)**, **2y Window**, **3y**, **All History**) "
-            "above the chart to zoom out across the full historical record."
-        )
 
     with tab_monthly:
         fig_monthly = create_monthly_breakdown_chart(
@@ -936,29 +1279,48 @@ if "solar_data" in st.session_state:
         st.plotly_chart(fig_monthly, width="stretch", config=plotly_config)
 
         if installation_cost > 0:
+            rate_val = float(electricity_rate)
             fig_payback = create_payback_chart(
                 installation_cost=installation_cost,
                 annual_savings=float(roi["annual_savings"]),
                 savings_lower=roi["savings_lower"],
                 savings_upper=roi["savings_upper"],
                 horizon_years=25,
+                annual_degradation=annual_degradation_rate,
+                weather_savings_half_lower=float(annual_bounds["weather_half_lower_kwh"]) * rate_val,
+                weather_savings_half_upper=float(annual_bounds["weather_half_upper_kwh"]) * rate_val,
+                model_savings_half_lower=float(annual_bounds["model_half_lower_kwh"]) * rate_val,
+                model_savings_half_upper=float(annual_bounds["model_half_upper_kwh"]) * rate_val,
             )
             st.plotly_chart(fig_payback, width="stretch", config=plotly_config)
 
-        st.markdown("##### 📅 12-Month Projected Energy & Savings Schedule")
+        max_monthly_savings = float(monthly_df["savings_upper"].max()) if len(monthly_df) else 0.0
+        savings_fmt = "$%.2f" if (0.0 < max_monthly_savings < 25.0) else "$%d"
         monthly_table = pd.DataFrame(
             {
                 "Month": monthly_df["Month"],
-                "Forecast Days": monthly_df["Days"],
                 "Conservative Yield (kWh)": monthly_df["yield_lower"].round(1),
                 "Expected Yield (kWh)": monthly_df["yield_pred"].round(1),
                 "Optimistic Yield (kWh)": monthly_df["yield_upper"].round(1),
-                "Conservative Savings ($)": monthly_df["savings_lower"].map(lambda v: f"${v:,.2f}"),
-                "Expected Savings ($)": monthly_df["savings_pred"].map(lambda v: f"${v:,.2f}"),
-                "Optimistic Savings ($)": monthly_df["savings_upper"].map(lambda v: f"${v:,.2f}"),
+                "Conservative Savings ($)": monthly_df["savings_lower"],
+                "Expected Savings ($)": monthly_df["savings_pred"],
+                "Optimistic Savings ($)": monthly_df["savings_upper"],
             }
         )
-        st.dataframe(monthly_table, hide_index=True, width="stretch")
+        with st.expander("12-Month Projected Energy & Savings Schedule"):
+            st.dataframe(
+                monthly_table,
+                hide_index=True,
+                width="stretch",
+                column_config={
+                    "Conservative Yield (kWh)": st.column_config.NumberColumn(format="%.1f"),
+                    "Expected Yield (kWh)": st.column_config.NumberColumn(format="%.1f"),
+                    "Optimistic Yield (kWh)": st.column_config.NumberColumn(format="%.1f"),
+                    "Conservative Savings ($)": st.column_config.NumberColumn(format=savings_fmt),
+                    "Expected Savings ($)": st.column_config.NumberColumn(format=savings_fmt),
+                    "Optimistic Savings ($)": st.column_config.NumberColumn(format=savings_fmt),
+                },
+            )
 
     with tab_weather:
         eff_percent_series = df["Adjusted_Efficiency"] * 100.0
@@ -968,50 +1330,139 @@ if "solar_data" in st.session_state:
         )
         st.plotly_chart(fig_efficiency, width="stretch", config=plotly_config)
 
-        fig_irradiance = create_time_series_chart(
-            series=df["ALLSKY_SFC_SW_DWN"],
-            title="Daily Surface Shortwave Downward Irradiance",
-            y_title="kWh/m²/day",
-            line_color="#f59e0b",
-        )
-        st.plotly_chart(fig_irradiance, width="stretch", config=plotly_config)
-
-        fig_temp = create_time_series_chart(
-            series=df["T2M"],
-            title="Daily Surface Temperature at 2 Meters",
-            y_title="°C",
-            line_color="#0284c7",
+        fig_temp = create_temperature_comparison_chart(
+            air_temp_series=df["T2M"],
+            cell_temp_series=df["Cell_Temp_C"],
+            stc_temp=25.0,
         )
         st.plotly_chart(fig_temp, width="stretch", config=plotly_config)
 
+        fig_irradiance = create_time_series_chart(
+            series=df["ALLSKY_SFC_SW_DWN"],
+            title="Solar Insolation (Peak Sun Hours / GHI) — Daily & 30-Day Rolling Avg",
+            y_title="Insolation (kWh/m²/day)",
+            unit_suffix="kWh/m²/day",
+            line_color="#f59e0b",
+            faded_color="rgba(245, 158, 11, 0.26)",
+            rangemode="tozero",
+        )
+        st.plotly_chart(fig_irradiance, width="stretch", config=plotly_config)
+
     with tab_data:
-        col_d1, col_d2 = st.columns(2)
+        loc_slug = re.sub(r"[^a-z0-9]+", "_", str(selected_location).lower()).strip("_")[:48] or "location"
 
-        with col_d1:
-            st.markdown("##### 🔮 365-Day Forecast Dataset")
-            fc_display = pd.DataFrame(
-                {
-                    "Date": forecast_yield_df.index.strftime("%Y-%m-%d"),
-                    "Irradiance (kWh/m²)": forecast_yield_df["irradiance_pred"].round(2),
-                    "Air (°C)": forecast_yield_df["temp_pred"].round(1),
-                    "Cell (°C)": forecast_yield_df["Cell_Temp_C"].round(1),
-                    "Eff (%)": (forecast_yield_df["Adjusted_Efficiency"] * 100.0).round(2),
-                    "Expected (kWh)": forecast_yield_df["yield_pred"].round(2),
-                    "Savings ($)": (forecast_yield_df["yield_pred"] * float(electricity_rate)).round(2),
-                }
-            )
-            st.dataframe(fc_display, hide_index=True, width="stretch")
+        fc_display = pd.DataFrame(
+            {
+                "Date": forecast_yield_df.index.strftime("%Y-%m-%d"),
+                "Irradiance (kWh/m²)": forecast_yield_df["irradiance_pred"].round(2),
+                "Air Temp (°C)": forecast_yield_df["temp_pred"].round(1),
+                "Cell Temp (°C)": forecast_yield_df["Cell_Temp_C"].round(1),
+                "Operating Eff. (%)": (forecast_yield_df["Adjusted_Efficiency"] * 100.0).round(2),
+                "Conservative Yield (kWh)": forecast_yield_df["yield_lower"].round(2),
+                "Expected Yield (kWh)": forecast_yield_df["yield_pred"].round(2),
+                "Optimistic Yield (kWh)": forecast_yield_df["yield_upper"].round(2),
+                "Expected Savings ($)": (forecast_yield_df["yield_pred"] * float(electricity_rate)).round(2),
+            }
+        )
 
-        with col_d2:
-            st.markdown("##### 📜 Historical Daily Dataset")
-            hist_display = pd.DataFrame(
+        monthly_export_df = pd.DataFrame(
+            {
+                "Month": monthly_df["Month"],
+                "Conservative Yield (kWh)": monthly_df["yield_lower"].round(1),
+                "Expected Yield (kWh)": monthly_df["yield_pred"].round(1),
+                "Optimistic Yield (kWh)": monthly_df["yield_upper"].round(1),
+                "Conservative Savings ($)": monthly_df["savings_lower"].round(2),
+                "Expected Savings ($)": monthly_df["savings_pred"].round(2),
+                "Optimistic Savings ($)": monthly_df["savings_upper"].round(2),
+            }
+        )
+
+        hist_display = pd.DataFrame(
+            {
+                "Date": df.index.strftime("%Y-%m-%d"),
+                "Irradiance (kWh/m²)": df["ALLSKY_SFC_SW_DWN"].round(2),
+                "Air Temp (°C)": df["T2M"].round(1),
+                "Cell Temp (°C)": df["Cell_Temp_C"].round(1),
+                "Operating Eff. (%)": (df["Adjusted_Efficiency"] * 100.0).round(2),
+                "Modeled Yield (kWh)": df["Daily_Yield_kWh"].round(2),
+            }
+        )
+
+        dataset_specs = {
+            "365-Day Forecast": (
+                fc_display,
+                f"solar_365d_forecast_{loc_slug}.csv",
+                f"365 daily forecast records ({fc_display['Date'].iloc[0]} to {fc_display['Date'].iloc[-1]}).",
                 {
-                    "Date": df.index.strftime("%Y-%m-%d"),
-                    "Irradiance (kWh/m²)": df["ALLSKY_SFC_SW_DWN"].round(2),
-                    "Air (°C)": df["T2M"].round(1),
-                    "Cell (°C)": df["Cell_Temp_C"].round(1),
-                    "Eff (%)": (df["Adjusted_Efficiency"] * 100.0).round(2),
-                    "Yield (kWh)": df["Daily_Yield_kWh"].round(2),
-                }
+                    "Irradiance (kWh/m²)": st.column_config.NumberColumn(format="%.2f"),
+                    "Air Temp (°C)": st.column_config.NumberColumn(format="%.1f"),
+                    "Cell Temp (°C)": st.column_config.NumberColumn(format="%.1f"),
+                    "Operating Eff. (%)": st.column_config.NumberColumn(format="%.2f"),
+                    "Conservative Yield (kWh)": st.column_config.NumberColumn(format="%.2f"),
+                    "Expected Yield (kWh)": st.column_config.NumberColumn(format="%.2f"),
+                    "Optimistic Yield (kWh)": st.column_config.NumberColumn(format="%.2f"),
+                    "Expected Savings ($)": st.column_config.NumberColumn(format="$%.2f"),
+                },
+            ),
+            "12-Month Summary": (
+                monthly_export_df,
+                f"solar_12m_summary_{loc_slug}.csv",
+                f"12 chronological monthly totals ({monthly_df['Month'].iloc[0]} to {monthly_df['Month'].iloc[-1]}).",
+                {
+                    "Conservative Yield (kWh)": st.column_config.NumberColumn(format="%.1f"),
+                    "Expected Yield (kWh)": st.column_config.NumberColumn(format="%.1f"),
+                    "Optimistic Yield (kWh)": st.column_config.NumberColumn(format="%.1f"),
+                    "Conservative Savings ($)": st.column_config.NumberColumn(format=savings_fmt),
+                    "Expected Savings ($)": st.column_config.NumberColumn(format=savings_fmt),
+                    "Optimistic Savings ($)": st.column_config.NumberColumn(format=savings_fmt),
+                },
+            ),
+            "Historical Record": (
+                hist_display,
+                f"solar_historical_daily_{loc_slug}.csv",
+                f"{len(hist_display):,} historical daily NASA POWER records ({hist_display['Date'].iloc[0]} to {hist_display['Date'].iloc[-1]}).",
+                {
+                    "Irradiance (kWh/m²)": st.column_config.NumberColumn(format="%.2f"),
+                    "Air Temp (°C)": st.column_config.NumberColumn(format="%.1f"),
+                    "Cell Temp (°C)": st.column_config.NumberColumn(format="%.1f"),
+                    "Operating Eff. (%)": st.column_config.NumberColumn(format="%.2f"),
+                    "Modeled Yield (kWh)": st.column_config.NumberColumn(format="%.2f"),
+                },
+            ),
+        }
+
+        col_view, col_dl = st.columns([3, 1], vertical_alignment="center")
+        with col_view:
+            dataset_view = (
+                st.segmented_control(
+                    "Dataset View",
+                    options=list(dataset_specs.keys()),
+                    default="365-Day Forecast",
+                    required=True,
+                    label_visibility="collapsed",
+                    key="active_dataset_view",
+                )
+                or "365-Day Forecast"
             )
-            st.dataframe(hist_display, hide_index=True, width="stretch")
+
+        active_df, active_filename, active_caption, active_col_cfg = dataset_specs[dataset_view]
+
+        with col_dl:
+            st.download_button(
+                label="Download CSV",
+                data=active_df.to_csv(index=False).encode("utf-8"),
+                file_name=active_filename,
+                mime="text/csv",
+                icon=":material/download:",
+                on_click="ignore",
+                width="stretch",
+                key=f"dl_{dataset_view}",
+            )
+
+        st.caption(active_caption)
+        st.dataframe(
+            active_df,
+            hide_index=True,
+            width="stretch",
+            column_config=active_col_cfg,
+        )
