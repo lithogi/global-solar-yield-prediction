@@ -22,9 +22,6 @@ build/
 dist/
 *.egg-info/
 
-# Internal project notes
-specs.md
-
 # OS & IDE metadata
 .DS_Store
 Thumbs.db
