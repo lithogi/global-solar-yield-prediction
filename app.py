@@ -1466,3 +1466,36 @@ if "solar_data" in st.session_state:
             width="stretch",
             column_config=active_col_cfg,
         )
+
+    st.divider()
+    with st.expander("Methodology & Key Assumptions"):
+        col_meth, col_assump = st.columns(2)
+        with col_meth:
+            st.markdown(
+                "**Modeling Pipeline**\n"
+                "- **Thermodynamics:** Estimates daytime solar cell heating above air temperature "
+                "via Ross / IEC 61215 (`NOCT = 45°C`), applying linear efficiency derating above `25°C` STC.\n"
+                "- **Forecasting:** Projects 365-day insolation with Meta's `Prophet` (annual Fourier "
+                "seasonality) paired with historical Day-of-Year ambient temperature climatology.\n"
+                "- **Uncertainty (P10–P90):** Aggregates daily intervals using deseasonalized AR(1) "
+                "storm-persistence quadrature and Empirical Bayes inter-annual climate variance from NASA records."
+            )
+        with col_assump:
+            st.markdown(
+                "**Scope & Assumptions**\n"
+                "- **Horizontal Irradiance:** Uses NASA POWER horizontal insolation (GHI)—a conservative "
+                "baseline vs. optimally tilted roof arrays (typically +10–20% annual yield).\n"
+                "- **Tariff Parity:** Values output at a flat retail rate assuming 100% self-consumption "
+                "or 1:1 net-metering credit.\n"
+                "- **Simple Cash Flow:** Undiscounted payback excluding inverter replacement, "
+                "wiring/clipping losses, financing, and O&M costs."
+            )
+        st.caption(
+            "Full equations and architecture details are available in the "
+            "[GitHub README](https://github.com/lithogi/global-solar-yield-prediction#methodology)."
+        )
+
+    st.caption(
+        "Meteorological data obtained from the NASA Langley Research Center (LaRC) Prediction of Worldwide "
+        "Energy Resource (POWER) Project funded through the NASA Earth Science/Applied Science Program."
+    )

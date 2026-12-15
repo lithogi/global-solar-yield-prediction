@@ -135,3 +135,9 @@ streamlit run app.py
 # 4. Run the unit test suite
 python -m unittest discover -v
 ```
+
+---
+
+## Acknowledgments
+
+Meteorological data obtained from the NASA Langley Research Center (LaRC) Prediction of Worldwide Energy Resource (POWER) Project funded through the NASA Earth Science/Applied Science Program.
