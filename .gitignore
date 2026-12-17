@@ -27,3 +27,6 @@ dist/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local scratch / roadmap notes
+todo.txt

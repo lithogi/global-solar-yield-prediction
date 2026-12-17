@@ -12,6 +12,7 @@ from physics import (
     calibrate_persistence_metrics,
     compute_calibrated_annual_yield,
     aggregate_monthly_forecast,
+    format_energy,
 )
 
 
@@ -354,6 +355,14 @@ class TestSolarPhysics(unittest.TestCase):
         # Unreachable payback (cost >= S1 / d) returns None cleanly
         roi_unreach = calculate_financial_roi(1000.0, 0.10, installation_cost=50000.0, annual_degradation=0.005)
         self.assertIsNone(roi_unreach["payback_years"])
+
+    def test_format_energy(self):
+        self.assertEqual(format_energy(0.0), "0.0 kWh")
+        self.assertEqual(format_energy(425.67), "425.7 kWh")
+        self.assertEqual(format_energy(999.9), "999.9 kWh")
+        self.assertEqual(format_energy(1000.0), "1.00 MWh")
+        self.assertEqual(format_energy(12_345.0), "12.35 MWh")
+        self.assertEqual(format_energy(-1500.0), "-1.50 MWh")
 
 
 if __name__ == "__main__":

@@ -677,3 +677,11 @@ def aggregate_monthly_forecast(
     return grouped
 
 
+def format_energy(kwh_val: float) -> str:
+    """Format kWh values cleanly into kWh or MWh depending on scale."""
+    if abs(kwh_val) >= 1000.0:
+        return f"{kwh_val / 1000.0:,.2f} MWh"
+    return f"{kwh_val:,.1f} kWh"
+
+
+
