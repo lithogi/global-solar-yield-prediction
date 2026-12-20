@@ -1,5 +1,7 @@
 # Global Solar Yield Predictor
 
+[![tests](https://github.com/lithogi/global-solar-yield-prediction/actions/workflows/tests.yml/badge.svg)](https://github.com/lithogi/global-solar-yield-prediction/actions/workflows/tests.yml)
+
 An interactive geospatial web application that estimates photovoltaic (PV) energy generation, thermodynamic efficiency losses, and 25-year financial payback for any coordinates on Earth.
 
 **Live Application:** [https://global-solar-yield.streamlit.app/](https://global-solar-yield.streamlit.app/)
