@@ -2,7 +2,7 @@
 
 [![tests](https://github.com/lithogi/global-solar-yield-prediction/actions/workflows/tests.yml/badge.svg)](https://github.com/lithogi/global-solar-yield-prediction/actions/workflows/tests.yml)
 
-An interactive geospatial web application that estimates photovoltaic (PV) energy generation, thermodynamic efficiency losses, and 25-year financial payback for any coordinates on Earth.
+Click any point on a world map to estimate solar panel output, heat losses, a 1-year forecast with P10/P90 uncertainty ranges, and 25-year financial payback using 1–10 years of NASA weather data.
 
 **Live Application:** [https://global-solar-yield.streamlit.app/](https://global-solar-yield.streamlit.app/)
 
@@ -12,11 +12,11 @@ An interactive geospatial web application that estimates photovoltaic (PV) energ
 
 ## Key Highlights
 
-* **Global Satellite Meteorology:** Streams 1–10 years of daily solar insolation and 2-meter air temperature records on demand from the [NASA POWER API](https://power.larc.nasa.gov/), paired with antimeridian-safe coordinate wrapping and reverse geocoding across land and marine regions.
-* **Cell-Level PV Thermodynamics:** Models daytime solar cell heating above ambient air temperature via the Ross / IEC 61215 Nominal Operating Cell Temperature ($\text{NOCT}$) relation before applying Standard Test Condition ($\text{STC}$) thermal derating and optional $0.5\%/\text{yr}$ compound module degradation.
-* **Zero-Latency Sensitivity Architecture:** Decouples and caches meteorological time-series forecasting (`Prophet` + Day-of-Year temperature climatology) from panel geometry, efficiency, degradation, and tariff inputs so parameter changes recalculate instantaneously without re-fitting the model.
-* **Autocorrelation-Adjusted Multi-Horizon Uncertainty (P10 / P90):** Propagates daily prediction intervals to monthly, annual, and 25-year horizons using deseasonalized AR(1) storm-persistence quadrature and Empirical Bayes inter-annual climate variance rather than naively summing daily quantiles (achieving `80.0%` empirical annual coverage across 30 backtested site-years).
-* **Modular, Unit-Tested Codebase:** Strict separation between API ingestion (`data_loader.py`), physics and uncertainty modeling (`physics.py`), cash-flow math (`finance.py`), forecasting (`forecaster.py`), visualization (`charts.py`), and presentation (`app.py`).
+* **Global weather data on demand:** Fetches 1–10 years of daily sunlight and air temperature for any coordinates from the [NASA POWER API](https://power.larc.nasa.gov/), with coordinate wrapping and reverse geocoding across land and ocean.
+* **Heat-loss & degradation modeling:** Estimates daytime panel heating above ambient air temperature (Ross / NOCT model), applies efficiency derating above $25^\circ\text{C}$ STC, and supports optional $0.5\%/\text{yr}$ compound module aging.
+* **Instant what-if recalculation:** Caches the weather forecast (`Prophet` + day-of-year temperature averages) separately from panel size, efficiency, degradation, and electricity rate so slider changes recalculate immediately without refitting.
+* **Realistic multi-horizon P10/P90 ranges:** Scales daily prediction intervals to monthly, annual, and 25-year horizons using historical day-to-day weather persistence and inter-annual variance rather than naively adding daily bounds (`80.0%` empirical annual coverage across 30 backtested site-years).
+* **Tested & benchmarked:** Modular codebase (`data_loader.py`, `physics.py`, `finance.py`, `forecaster.py`, `charts.py`, `app.py`) with 28 unit tests in CI and reproducible benchmarks against EU PVGIS v5.3 and a 30 site-year rolling backtest.
 
 ---
 
@@ -27,7 +27,7 @@ flowchart LR
     A["Map Click (Lat, Lon)"] --> B["NASA POWER API & Reverse Geocoder"]
     B --> C["Historical Daily GHI & 2m Air Temp"]
     C --> D["Prophet Irradiance Model + DOY Temp Climatology"]
-    C --> E["Historical NOCT Physics & Persistence Calibration"]
+    C --> E["Historical NOCT Physics & Persistence Estimation"]
     D --> F["365-Day Forecasted Panel Yield & Degradation"]
     E --> G["Monthly, Annual & 25-Yr P10/P90 ROI"]
     F --> G
@@ -38,13 +38,17 @@ flowchart LR
 ## Methodology
 
 ### 1. Geospatial & Meteorological Data Acquisition
+> **TL;DR:** Click the map, pull daily sunlight and air temperature from NASA POWER, and drop missing-data placeholders.
+
 Clicking any point on the interactive Folium map normalizes longitude into $[-180^\circ, 180^\circ]$, resolves a human-readable locality or water body via the keyless BigDataCloud Reverse Geocoding API, and queries the NASA POWER Renewable Energy (`RE`) daily point endpoint for two primary parameters:
 * **`ALLSKY_SFC_SW_DWN`:** All-Sky Surface Shortwave Downward Irradiance (Global Horizontal Irradiance / daily solar insolation $H$, in $\text{kWh/m}^2\text{/day}$, numerically equivalent to Peak Sun Hours per day).
 * **`T2M`:** Ambient air temperature at 2 meters above surface ($T_{\text{air}}$, in $^\circ\text{C}$).
 
-Missing fill records (`-999.0`) reported by NASA satellite assimilation are filtered prior to modeling.
+Missing fill records (`-999.0`) from NASA POWER are dropped prior to modeling.
 
 ### 2. Photovoltaic Thermodynamics & Degradation
+> **TL;DR:** Dark solar panels run $15\text{–}25^\circ\text{C}$ hotter than the surrounding air, so we estimate cell temperature first, derate efficiency above $25^\circ\text{C}$, and optionally apply $0.5\%/\text{yr}$ aging.
+
 Solar panels are rated under Standard Test Conditions ($\text{STC}$) at a **cell** temperature of $25^\circ\text{C}$ ($T_{\text{STC}} = 25^\circ\text{C}$). Because dark silicon modules absorb solar radiation, daytime operating cell temperatures routinely exceed ambient air temperature by $15^\circ\text{C}\text{–}25^\circ\text{C}$, triggering thermal efficiency losses even on mild spring days.
 
 1. **Operating Cell Temperature (Ross / IEC 61215 NOCT Model):**
@@ -79,10 +83,12 @@ $$
    retaining $\approx 88.5\%$ of initial rated output by Year 25.
 
 ### 3. Time-Series Forecasting & Multi-Horizon Uncertainty
+> **TL;DR:** Prophet forecasts daily sunlight and day-of-year averages project temperature; multi-day P10/P90 bounds scale with historical weather persistence instead of naively adding daily worst cases.
+
 * **Irradiance & Temperature Projection:** Meta's `Prophet` is fitted on historical daily insolation with annual Fourier seasonality enabled (weekly and diurnal terms disabled) to project 365 days of expected irradiance ($\hat{H}_t$) and an $80\%$ daily prediction interval ($[H_{\text{low}, t}, H_{\text{high}, t}]$, clipped at $0$). Future daily ambient temperature is projected from multi-year Day-of-Year ($1\dots 366$) historical climatology so cell-heating derating reflects seasonal thermal regimes without fitting noisy weather trends.
-* **Autocorrelation-Adjusted Multi-Day Bounds:** Prophet's daily $80\%$ interval captures single-day cloud-cover variability. Linearly summing daily 10th-percentile bounds across a month or year would implicitly assume 365 consecutive overcast days ($100\%$ day-to-day error correlation), inflating annual uncertainty to $\pm 40\%\text{–}60\%$. Instead, for any aggregation period $P$ of length $N$ days:
-  1. Historical irradiance is deseasonalized via a 2-harmonic annual Fourier regression to estimate lag-1 synoptic weather persistence $\hat{\rho}_1 \in [0, 0.75]$ across contiguous days.
-  2. Daily lower/upper yield half-widths $\delta_{\pm, t}$ aggregate via the exact finite-sample AR(1) sum-variance inflation factor:
+* **Autocorrelation-Adjusted Multi-Day Bounds:** Prophet's daily $80\%$ interval captures single-day cloud-cover variability. Linearly summing daily 10th-percentile bounds across a year implicitly assumes 365 consecutive overcast days ($100\%$ day-to-day error correlation), inflating annual uncertainty to $\pm 30\%\text{–}45\%$ (averaging $\pm 33.5\%$ in our backtest below). Instead, for any aggregation period $P$ of length $N$ days:
+  1. Historical irradiance is deseasonalized via a 2-harmonic annual Fourier regression to estimate lag-1 weather persistence $\hat{\rho}_1 \in [0, 0.75]$ across contiguous days.
+  2. Daily lower/upper yield half-widths $\delta_{\pm, t}$ aggregate via the finite-sample AR(1) sum-variance inflation factor:
 
 $$
 f_{\text{AR1}}(N, \hat{\rho}_1) = 1 + \frac{2\hat{\rho}_1}{1 - \hat{\rho}_1}\left(1 - \frac{1 - \hat{\rho}_1^N}{N(1 - \hat{\rho}_1)}\right), \qquad \Delta_{\text{syn}, \pm}(P) = \sqrt{f_{\text{AR1}}(N, \hat{\rho}_1) \sum_{t \in P} \delta_{\pm, t}^2}
@@ -91,11 +97,15 @@ $$
   3. Synoptic variance is combined in quadrature with Empirical Bayes inter-annual climate regime variance ($\sigma_{\text{regime}}$) and sample-size-dependent baseline estimation error ($\sigma_{\text{model}} = \sqrt{\sigma_{\text{inter}}^2 / K_{\text{eff}} + 0.025^2}$, where $K_{\text{eff}}$ is historical years fetched). Across the 25-year horizon, transient year-to-year weather uncertainty scales sub-linearly as $\sqrt{\sum_{t=1}^T w_t^2}$ while systematic resource uncertainty scales as $\sum_{t=1}^T w_t$ (with degradation weights $w_t = (1 - d)^{t-1}$).
 
 ### 4. Financial & Payback Model
+> **TL;DR:** Multiply projected kWh by your electricity rate to estimate annual savings, simple ROI, and undiscounted break-even year.
+
 Projected generation is valued against the user's retail electricity tariff ($r_{\text{elec}}$, in USD/kWh). Simple annual ROI reflects Year-1 bill savings relative to net installation cost ($C_0$), and undiscounted payback period is interpolated continuously within the crossover year $M$ where cumulative cash inflow $\sum_{m=1}^M S_1 (1 - d)^{m-1}$ reaches $C_0$.
 
 ---
 
 ## Model Validation
+
+> **TL;DR:** Across five climates, modeled yields sit `-4%` to `-13%` below optimally tilted EU PVGIS v5.3 benchmarks (consistent with using horizontal irradiance), 30 rolling-origin site-years achieve `80.0%` annual P10/P90 coverage (`84.1%` daily, `71.4%` monthly), and Prophet beats plain climatology on daily error while trailing on annual totals.
 
 ### Physics Benchmark vs. EU PVGIS v5.3
 
