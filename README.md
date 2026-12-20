@@ -14,7 +14,7 @@ An interactive geospatial web application that estimates photovoltaic (PV) energ
 * **Cell-Level PV Thermodynamics:** Models daytime solar cell heating above ambient air temperature via the Ross / IEC 61215 Nominal Operating Cell Temperature ($\text{NOCT}$) relation before applying Standard Test Condition ($\text{STC}$) thermal derating and optional $0.5\%/\text{yr}$ compound module degradation.
 * **Zero-Latency Sensitivity Architecture:** Decouples and caches meteorological time-series forecasting (`Prophet` + Day-of-Year temperature climatology) from panel geometry, efficiency, degradation, and tariff inputs so parameter changes recalculate instantaneously without re-fitting the model.
 * **Calibrated Multi-Horizon Uncertainty (P10 / P90):** Propagates daily prediction intervals to monthly, annual, and 25-year horizons using deseasonalized AR(1) storm-persistence quadrature and Empirical Bayes inter-annual climate variance rather than naively summing daily quantiles.
-* **Modular, Unit-Tested Codebase:** Strict separation between API ingestion (`data_loader.py`), physics and financial modeling (`physics.py`), forecasting (`forecaster.py`), and presentation (`app.py`).
+* **Modular, Unit-Tested Codebase:** Strict separation between API ingestion (`data_loader.py`), physics and uncertainty modeling (`physics.py`), cash-flow math (`finance.py`), forecasting (`forecaster.py`), visualization (`charts.py`), and presentation (`app.py`).
 
 ---
 
@@ -93,9 +93,43 @@ Projected generation is valued against the user's retail electricity tariff ($r_
 
 ---
 
+## Model Validation
+
+### Physics Benchmark vs. EU PVGIS v5.3
+
+To benchmark our module-level physics against an established industry simulator, [`validation/compare_pvgis.py`](validation/compare_pvgis.py) compares a $1.0\text{ kWp}$ crystalline-silicon array ($5\text{ m}^2$ at $20\%$ STC efficiency, $0.35\%/^\circ\text{C}$ temperature coefficient, $\text{NOCT} = 45^\circ\text{C}$) across five climates using 10 years of NASA POWER records (`2016-12-22` to `2026-12-14`, run `2026-12-20`) against the European Commission's [PVGIS v5.3](https://re.jrc.ec.europa.eu/pvg_tools/en/) `PVcalc` API with user balance-of-system losses set to `0%` (`loss=0`).
+
+| Site | Lat | Our Model (kWh/kWp/yr) | PVGIS Flat (0% loss) | Diff vs. Flat | PVGIS Opt. Tilt (0% loss) | Diff vs. Tilt |
+|---|---:|---:|---:|---:|---:|---:|
+| Singapore | +1.4° | 1,544 | 1,611 | -4.2% | 1,611 (0°) | -4.2% |
+| Phoenix, US | +33.4° | 1,929 | 1,839 | +4.9% | 2,127 (34°) | -9.3% |
+| Sydney, AU | -33.9° | 1,600 | 1,565 | +2.3% | 1,819 (35°) | -12.1% |
+| London, UK | +51.5° | 1,084 | 983 | +10.3% | 1,188 (40°) | -8.8% |
+| Oslo, NO | +59.9° | 972 | 864 | +12.5% | 1,114 (45°) | -12.7% |
+
+*PVGIS databases (`2005–2023`): `PVGIS-ERA5` for Singapore, Phoenix, and Sydney; `PVGIS-SARAH3` for London and Oslo. Reproduce with `python validation/compare_pvgis.py` (values shift slightly over time as the rolling 10-year NASA POWER window advances).*
+
+* **Conservative vs. optimally tilted arrays (`-4.2%` to `-12.7%`):** Using horizontal insolation (GHI) rather than tilted Plane-of-Array (POA) irradiance keeps annual estimates consistently below optimally tilted PVGIS output—closest near the equator in Singapore (`0°` optimal tilt) and roughly `9%–13%` lower across mid- and high-latitude sites.
+* **Flat-panel differences decompose cleanly into radiation source + unmodeled optical losses:** Even at `loss=0%`, PVGIS models angle-of-incidence (AOI) reflection, low-irradiance efficiency drop, spectral effects, and wind cooling, whereas our module model applies Ross NOCT thermal derating only. As a result, our effective performance ratio (`Yield / GHI`) is `3.2–6.2` percentage points higher than PVGIS flat-panel PR across all five sites (most pronounced at high latitudes where shallow sun angles increase flat-panel reflection). Meanwhile, NASA POWER (`2016–2026`) reports `-7.7%` lower GHI than `PVGIS-ERA5` (`2005–2023`) in Singapore and `+4.5%` to `+5.4%` higher GHI than `PVGIS-SARAH3` (`2005–2023`) in London and Oslo, explaining the remainder of the flat-panel spread.
+
+<details>
+<summary>Diagnostics: Irradiance Source (GHI) vs. Conversion Model (Performance Ratio)</summary>
+
+| Site | PVGIS DB (2005–2023) | NASA GHI (kWh/m²/yr) | PVGIS Flat GHI | GHI Diff | Avg Cell Temp | Our PR (Yield/GHI) | PVGIS Flat PR |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Singapore | `PVGIS-ERA5` | 1,669 | 1,809 | -7.7% | 45.2°C | 92.5% | 89.0% |
+| Phoenix, US | `PVGIS-ERA5` | 2,119 | 2,145 | -1.2% | 45.8°C | 91.0% | 85.7% |
+| Sydney, AU | `PVGIS-ERA5` | 1,698 | 1,720 | -1.3% | 37.2°C | 94.2% | 91.0% |
+| London, UK | `PVGIS-SARAH3` | 1,118 | 1,070 | +4.5% | 23.1°C | 96.9% | 91.8% |
+| Oslo, NO | `PVGIS-SARAH3` | 1,000 | 949 | +5.4% | 15.8°C | 97.2% | 91.0% |
+
+</details>
+
+---
+
 ## Assumptions & Scope Boundaries
 
-* **Global Horizontal vs. Plane-of-Array Irradiance:** NASA's `ALLSKY_SFC_SW_DWN` measures horizontal surface insolation (GHI) rather than tilted Plane-of-Array (POA) irradiance. For optimally tilted mid-latitude arrays, horizontal insolation serves as a conservative baseline (tilted arrays typically capture $10\%\text{–}20\%$ more annual energy depending on latitude and azimuth).
+* **Global Horizontal vs. Plane-of-Array Irradiance:** NASA's `ALLSKY_SFC_SW_DWN` measures horizontal surface insolation (GHI) rather than tilted Plane-of-Array (POA) irradiance. For optimally tilted mid- and high-latitude arrays, horizontal insolation serves as a conservative baseline—running roughly $9\%\text{–}13\%$ lower in our [PVGIS benchmark](#physics-benchmark-vs-eu-pvgis-v53) (and excluding angle-of-incidence reflection, spectral, and low-irradiance losses).
 * **Daytime Irradiance Window:** Mean daytime cell heating distributes daily insolation across a fixed $8\text{-hour}$ effective generation window without wind-speed convective cooling adjustments.
 * **Tariff & Net-Metering Parity:** Financial projections assume $100\%$ self-consumption (or $1\!:\!1$ retail net-metering credit) at a flat electricity rate. Cash flows are undiscounted and exclude inverter replacement, balance-of-system clipping/wiring losses, financing costs, and O&M expenses.
 
@@ -104,14 +138,20 @@ Projected generation is valued against the user's retail electricity tariff ($r_
 ## Repository Structure
 
 ```text
-├── app.py                # Streamlit UI, Folium map interaction, KPI cards, and Plotly charts
-├── data_loader.py        # NASA POWER API client, coordinate normalization, and reverse geocoding
-├── physics.py            # Ross NOCT thermodynamics, degradation, P10/P90 calibration, and ROI math
-├── forecaster.py         # Prophet annual-seasonality irradiance model and DOY temperature climatology
-├── requirements.txt      # Pinned runtime dependencies
-├── test_data_loader.py   # Unit tests for API parsing, longitude wrapping, and geocoding payloads
-├── test_physics.py       # Unit tests for cell heating, efficiency derating, persistence, and ROI
-└── test_forecaster.py    # Unit tests for climatology and Prophet forecast invariants
+├── app.py                        # Streamlit UI, Folium map interaction, sidebar, and KPI layout
+├── charts.py                     # Plotly figure builders for yield, monthly, payback, and climate views
+├── data_loader.py                # NASA POWER API client, coordinate normalization, and reverse geocoding
+├── physics.py                    # Ross NOCT thermodynamics, degradation, P10/P90 calibration, and ROI math
+├── finance.py                    # Currency formatting and 25-year cumulative cash-flow / uncertainty curves
+├── forecaster.py                 # Prophet annual-seasonality irradiance model and DOY temperature climatology
+├── requirements.txt              # Runtime dependencies
+├── validation/
+│   └── compare_pvgis.py          # Reproducible 5-climate physics benchmark against EU PVGIS v5.3
+└── tests/
+    ├── test_data_loader.py       # Unit tests for API parsing, longitude wrapping, and geocoding payloads
+    ├── test_physics.py           # Unit tests for cell heating, efficiency derating, persistence, and ROI
+    ├── test_finance.py           # Unit tests for currency formatting and multi-year cash-flow bounds
+    └── test_forecaster.py        # Unit tests for climatology and Prophet forecast invariants
 ```
 
 ---
@@ -140,4 +180,5 @@ python -m unittest discover -v
 
 ## Acknowledgments
 
-Meteorological data obtained from the NASA Langley Research Center (LaRC) Prediction of Worldwide Energy Resource (POWER) Project funded through the NASA Earth Science/Applied Science Program.
+* Meteorological data obtained from the NASA Langley Research Center (LaRC) Prediction of Worldwide Energy Resource (POWER) Project funded through the NASA Earth Science/Applied Science Program.
+* Benchmark photovoltaic yield comparisons use the [Photovoltaic Geographical Information System (PVGIS v5.3)](https://re.jrc.ec.europa.eu/pvg_tools/en/) provided by the European Commission Joint Research Centre (JRC).
