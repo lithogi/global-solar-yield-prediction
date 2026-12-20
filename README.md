@@ -13,7 +13,7 @@ An interactive geospatial web application that estimates photovoltaic (PV) energ
 * **Global Satellite Meteorology:** Streams 1–10 years of daily solar insolation and 2-meter air temperature records on demand from the [NASA POWER API](https://power.larc.nasa.gov/), paired with antimeridian-safe coordinate wrapping and reverse geocoding across land and marine regions.
 * **Cell-Level PV Thermodynamics:** Models daytime solar cell heating above ambient air temperature via the Ross / IEC 61215 Nominal Operating Cell Temperature ($\text{NOCT}$) relation before applying Standard Test Condition ($\text{STC}$) thermal derating and optional $0.5\%/\text{yr}$ compound module degradation.
 * **Zero-Latency Sensitivity Architecture:** Decouples and caches meteorological time-series forecasting (`Prophet` + Day-of-Year temperature climatology) from panel geometry, efficiency, degradation, and tariff inputs so parameter changes recalculate instantaneously without re-fitting the model.
-* **Calibrated Multi-Horizon Uncertainty (P10 / P90):** Propagates daily prediction intervals to monthly, annual, and 25-year horizons using deseasonalized AR(1) storm-persistence quadrature and Empirical Bayes inter-annual climate variance rather than naively summing daily quantiles.
+* **Autocorrelation-Adjusted Multi-Horizon Uncertainty (P10 / P90):** Propagates daily prediction intervals to monthly, annual, and 25-year horizons using deseasonalized AR(1) storm-persistence quadrature and Empirical Bayes inter-annual climate variance rather than naively summing daily quantiles (achieving `80.0%` empirical annual coverage across 30 backtested site-years).
 * **Modular, Unit-Tested Codebase:** Strict separation between API ingestion (`data_loader.py`), physics and uncertainty modeling (`physics.py`), cash-flow math (`finance.py`), forecasting (`forecaster.py`), visualization (`charts.py`), and presentation (`app.py`).
 
 ---
@@ -27,7 +27,7 @@ flowchart LR
     C --> D["Prophet Irradiance Model + DOY Temp Climatology"]
     C --> E["Historical NOCT Physics & Persistence Calibration"]
     D --> F["365-Day Forecasted Panel Yield & Degradation"]
-    E --> G["Calibrated Monthly, Annual & 25-Yr P10/P90 ROI"]
+    E --> G["Monthly, Annual & 25-Yr P10/P90 ROI"]
     F --> G
 ```
 
@@ -76,9 +76,9 @@ $$
 
    retaining $\approx 88.5\%$ of initial rated output by Year 25.
 
-### 3. Time-Series Forecasting & Uncertainty Calibration
+### 3. Time-Series Forecasting & Multi-Horizon Uncertainty
 * **Irradiance & Temperature Projection:** Meta's `Prophet` is fitted on historical daily insolation with annual Fourier seasonality enabled (weekly and diurnal terms disabled) to project 365 days of expected irradiance ($\hat{H}_t$) and an $80\%$ daily prediction interval ($[H_{\text{low}, t}, H_{\text{high}, t}]$, clipped at $0$). Future daily ambient temperature is projected from multi-year Day-of-Year ($1\dots 366$) historical climatology so cell-heating derating reflects seasonal thermal regimes without fitting noisy weather trends.
-* **Autocorrelation-Calibrated Multi-Day Bounds:** Prophet's daily $80\%$ interval captures single-day cloud-cover variability. Linearly summing daily 10th-percentile bounds across a month or year would implicitly assume 365 consecutive overcast days ($100\%$ day-to-day error correlation), inflating annual uncertainty to $\pm 40\%\text{–}60\%$. Instead, for any aggregation period $P$ of length $N$ days:
+* **Autocorrelation-Adjusted Multi-Day Bounds:** Prophet's daily $80\%$ interval captures single-day cloud-cover variability. Linearly summing daily 10th-percentile bounds across a month or year would implicitly assume 365 consecutive overcast days ($100\%$ day-to-day error correlation), inflating annual uncertainty to $\pm 40\%\text{–}60\%$. Instead, for any aggregation period $P$ of length $N$ days:
   1. Historical irradiance is deseasonalized via a 2-harmonic annual Fourier regression to estimate lag-1 synoptic weather persistence $\hat{\rho}_1 \in [0, 0.75]$ across contiguous days.
   2. Daily lower/upper yield half-widths $\delta_{\pm, t}$ aggregate via the exact finite-sample AR(1) sum-variance inflation factor:
 
@@ -125,6 +125,41 @@ To benchmark our module-level physics against an established industry simulator,
 
 </details>
 
+### Rolling-Origin P10/P90 Uncertainty Backtest
+
+To test whether the $80\%$ prediction intervals match empirical outcomes, [`validation/backtest_forecast.py`](validation/backtest_forecast.py) runs 6 expanding-window 1-year holdouts per site across the same five climates using ~11 years of NASA POWER data (`2015-12-23` to `2026-12-14`, run `2026-12-20`; training windows of `~5` to `~10` years, **30 site-years / 360 site-months / ~10,950 days** total). Each fold runs the exact production pipeline (`forecast_solar_weather` → `compute_forecasted_yield` → AR(1) + Empirical Bayes multi-horizon bounds) and checks how often realized yield falls inside the predicted $80\%$ interval.
+
+| Site | Site-Years | Daily Cov. (Half-Width) | Monthly Cov. (Half-Width) | Annual Cov. (Half-Width) |
+|---|---:|---:|---:|---:|
+| Singapore | 6 | 83.9% (±31.1%) | 62.5% (±7.8%) | 100.0% (6/6, ±5.0%) |
+| Phoenix, US | 6 | 88.4% (±18.4%) | 76.4% (±6.1%) | 83.3% (5/6, ±4.4%) |
+| Sydney, AU | 6 | 82.5% (±39.3%) | 63.9% (±11.0%) | 66.7% (4/6, ±6.3%) |
+| London, UK | 6 | 82.7% (±43.9%) | 75.0% (±12.5%) | 50.0% (3/6, ±6.0%) |
+| Oslo, NO | 6 | 83.1% (±46.4%) | 79.2% (±13.1%) | 100.0% (6/6, ±6.8%) |
+| **Pooled (All Sites)** | **30** | **84.1% (±33.5%)** | **71.4% (±9.5%)** | **80.0% (24/30, ±5.5%)** |
+
+*Reproduce with `python validation/backtest_forecast.py`. Reference: naively summing daily bounds linearly yields `100.0%` (`30/30`) annual coverage at an unusable `±33.5%` average half-width.*
+
+* **Annual intervals (`80.0%`, `24/30`, `±5.5%`):** Pooled annual coverage hits the nominal `80%` target while reducing interval width $6\times$ relative to naive daily summation (`±5.5%` vs. `±33.5%`).
+* **Daily intervals (`84.1%`, `±33.5%`):** Slightly conservative out of the box from Prophet's symmetric Gaussian `interval_width=0.80` (most visible in Phoenix at `88.4%`, where clear-sky desert days cluster tightly near the upper ceiling).
+* **Monthly intervals (`71.4%`, `±9.5%`):** Modestly under-cover the `80%` nominal target—primarily in Singapore (`62.5%`) and Sydney (`63.9%`), where multi-week monsoon and synoptic weather regimes persist longer than a lag-1 AR(1) decay captures.
+
+### Prophet vs. Day-of-Year Climatology Baseline
+
+On the same 30 rolling-origin holdouts, [`validation/backtest_forecast.py`](validation/backtest_forecast.py) benchmarks Prophet's yield forecast against a plain Day-of-Year ($1\dots 366$) mean GHI baseline using identical DOY temperature climatology and Ross NOCT physics (`kWh/kWp`):
+
+| Site | Prophet Daily MAE | Clim. Daily MAE | Prophet Daily RMSE | Clim. Daily RMSE | Prophet Annual MAPE | Clim. Annual MAPE |
+|---|---:|---:|---:|---:|---:|---:|
+| Singapore | 0.795 | 0.832 | 1.017 | 1.072 | 1.36% | 1.62% |
+| Phoenix, US | 0.523 | 0.535 | 0.760 | 0.791 | 2.33% | 1.43% |
+| Sydney, AU | 1.035 | 1.053 | 1.324 | 1.367 | 4.87% | 3.91% |
+| London, UK | 0.745 | 0.772 | 0.988 | 1.033 | 6.96% | 4.32% |
+| Oslo, NO | 0.727 | 0.751 | 1.038 | 1.091 | 3.34% | 2.19% |
+| **Pooled (All Sites)** | **0.765** | **0.789** | **1.041** | **1.086** | **3.77%** | **2.69%** |
+
+* **Daily accuracy:** Prophet beats raw DOY climatology at every site (`0.765` vs. `0.789` kWh/kWp/day MAE, `-3.0%`; `1.041` vs. `1.086` RMSE, `-4.1%`), because smooth Fourier seasonality avoids the sampling noise of averaging only 5–10 observations per calendar day.
+* **Annual totals:** Plain DOY climatology achieves lower annual MAPE (`2.69%` vs. `3.77%`, winning at 4 of 5 sites; largest gap in London at `4.32%` vs. `6.96%`). Because solar irradiance is largely stationary over 5–10 year windows, Prophet's default piecewise-linear trend can occasionally over-extrapolate short-term multi-year weather anomalies (which also explains London's lower `3/6` annual interval coverage). Prophet is retained for its smooth daily seasonal curve and daily uncertainty bounds, with this trade-off documented explicitly.
+
 ---
 
 ## Assumptions & Scope Boundaries
@@ -141,12 +176,13 @@ To benchmark our module-level physics against an established industry simulator,
 ├── app.py                        # Streamlit UI, Folium map interaction, sidebar, and KPI layout
 ├── charts.py                     # Plotly figure builders for yield, monthly, payback, and climate views
 ├── data_loader.py                # NASA POWER API client, coordinate normalization, and reverse geocoding
-├── physics.py                    # Ross NOCT thermodynamics, degradation, P10/P90 calibration, and ROI math
+├── physics.py                    # Ross NOCT thermodynamics, degradation, P10/P90 bounds, and ROI math
 ├── finance.py                    # Currency formatting and 25-year cumulative cash-flow / uncertainty curves
 ├── forecaster.py                 # Prophet annual-seasonality irradiance model and DOY temperature climatology
 ├── requirements.txt              # Runtime dependencies
 ├── validation/
-│   └── compare_pvgis.py          # Reproducible 5-climate physics benchmark against EU PVGIS v5.3
+│   ├── compare_pvgis.py          # Reproducible 5-climate physics benchmark against EU PVGIS v5.3
+│   └── backtest_forecast.py      # Rolling-origin P10/P90 coverage backtest and DOY climatology baseline
 └── tests/
     ├── test_data_loader.py       # Unit tests for API parsing, longitude wrapping, and geocoding payloads
     ├── test_physics.py           # Unit tests for cell heating, efficiency derating, persistence, and ROI
